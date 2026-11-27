@@ -1,0 +1,79 @@
+paths:
+  raw_dir: "data/raw"
+  processed_dir: "data/processed"
+  outputs_dir: "data/outputs"
+
+simulation:
+  num_warehouses: 3
+  num_stores: 10
+  num_skus: 15
+  history_days: 365
+  random_seed: 42
+
+generator:
+  # Demand patterns
+  base_demand_min: 25
+  base_demand_max: 110
+  store_demand_multiplier_min: 0.60
+  store_demand_multiplier_max: 1.40
+  weekend_lift: 0.25
+  promo_probability: 0.12
+  promo_lift: 0.40
+  demand_noise_cv: 0.18
+
+  # Pricing
+  price_min: 1.50
+  price_max: 25.00
+  price_jitter: 0.05
+
+  # Warehouse batches / expiry buckets (days relative to last sales date)
+  batches_per_sku_min: 2
+  batches_per_sku_max: 3
+  batch_quantity_min: 80
+  batch_quantity_max: 450
+  near_expiry_days_min: 3
+  near_expiry_days_max: 6
+  medium_expiry_days_min: 10
+  medium_expiry_days_max: 25
+  fresh_expiry_days_min: 30
+  fresh_expiry_days_max: 60
+
+  # Transport network
+  transport_cost_min: 2.0
+  transport_cost_max: 15.0
+  lead_time_min: 1
+  lead_time_max: 4
+  route_capacity_min: 400
+  route_capacity_max: 1200
+
+  # Store inventory
+  low_stock_probability: 0.40
+  low_stock_max: 25
+  healthy_stock_min: 120
+  healthy_stock_max: 400
+  storage_headroom_min: 100
+  storage_headroom_max: 500
+
+forecasting:
+  model: "xgboost_point"   # Options later: xgboost_point, xgboost_quantile, prophet
+  horizon_days: 7
+  test_days: 28
+  xgboost:
+    objective: "reg:squarederror"
+    n_estimators: 400
+    max_depth: 4
+    learning_rate: 0.05
+    subsample: 0.9
+    colsample_bytree: 0.9
+    min_child_weight: 1
+    reg_lambda: 1.0
+    tree_method: "hist"
+    n_jobs: -1
+    random_state: 42
+
+optimization:
+  planning_horizon_days: 7
+  min_sell_days: 2
+  shortage_penalty_alpha: 100.0
+  expiry_penalty_beta: 60.0
+  fefo_epsilon: 0.001

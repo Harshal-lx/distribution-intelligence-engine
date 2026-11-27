@@ -1,0 +1,32 @@
+[project]
+name = "distribution-intelligence-engine"
+version = "0.1.0"
+description = "Add your description here"
+readme = "README.md"
+authors = [
+    { name = "Harshal-lx", email = "lxharshal01@gmail.com" }
+]
+requires-python = ">=3.12"
+dependencies = [
+    "numpy>=2.5.5",
+    "pandas>=3.1.1",
+    "plotly>=7.2.0",
+    "pulp[cbc]>=4.3.1",
+    "pyarrow>=26.0.1",
+    "pyyaml>=6.0.4",
+    "scikit-learn>=1.9.1",
+    "streamlit>=1.67.0",
+    "xgboost>=3.4.1",
+]
+
+[project.scripts]
+distribution-intelligence-engine = "distribution_intelligence_engine:main"
+
+[build-system]
+requires = ["uv_build>=0.13.10,<0.14.0"]
+build-backend = "uv_build"
+
+[dependency-groups]
+dev = [
+    "pytest>=9.2.0",
+]
