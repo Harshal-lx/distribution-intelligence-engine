@@ -10,7 +10,8 @@ executive flex the network in the sidebar. Results are compared across six tabs:
 
 1. the live network map + KPIs,
 2. the FEFO dispatch plan,
-3. the Dark Store 3D slotting heatmap + put-away simulator (Module 1),
+3. the Dark Store rack elevation / 3D isometric slotting view + put-away
+   simulator (Module 1),
 4. the Phantom Inventory Radar + cycle-count audit queue (Module 2),
 5. the risk/forecast explorer,
 6. a scenario comparison table.
@@ -50,10 +51,10 @@ from mfc_preview import (
     AUDIT_RISK_THRESHOLD,
     MODULE_FILES,
     MFCModuleData,
-    TIER_TYPES,
     load_module_data,
     route_putaway,
 )
+from rack_views import isometric_figure, rack_elevation_html
 from src.optimization.baseline import load_config, resolve_path
 from src.optimization.risk_engine import (
     compute_store_risk,
@@ -79,12 +80,16 @@ HUB_OFFLINE_COLOR = "#B45353"
 STORE_HEALTHY_COLOR = "#22C55E"
 STORE_RISK_COLOR = "#EF4444"
 MAP_CENTER = {"lat": 15.862, "lon": 74.515}
-MAP_ZOOM = 11.5
+MAP_ZOOM = 12.1
 # Display heuristic: an MFC is red once this share of its assortment is flagged.
 STORE_RISK_SKU_SHARE = 0.4
 
-#: Session-state key shared by the Module 1 heatmap and Module 2 audit controls.
+#: Session-state key shared by the rack views and Module 2 audit controls.
 AUDIT_STATE_KEY = "audit_hold_locks"
+
+#: Session-state key holding simulated put-away writes per store and bin:
+#: ``{store_id: {bin_id: {assigned_qty, fill_rate_pct, sku_id?}}}``.
+LIVE_SLOTTING_KEY = "live_slotting_overrides"
 
 # kpi -> (is_currency, is_percent)
 KPI_DISPLAY = {
@@ -663,8 +668,13 @@ def _build_belagavi_map(
     dispatch: pd.DataFrame,
     store_view: pd.DataFrame,
     disabled: tuple[str, ...],
+    hub_focus: str | None = None,
 ) -> go.Figure:
-    """Build the Belagavi control-tower map with FEFO lanes and risk markers."""
+    """Build the Belagavi control-tower map with FEFO lanes and risk markers.
+
+    ``hub_focus`` isolates the outbound FEFO lanes of one regional hub while
+    every hub and dark store stays visible on the canvas.
+    """
 
     figure = go.Figure()
 
@@ -704,6 +714,8 @@ def _build_belagavi_map(
         .groupby(["warehouse_id", "store_id"], as_index=False)["ship_qty"]
         .sum()
     )
+    if hub_focus is not None:
+        lanes = lanes[lanes["warehouse_id"] == str(hub_focus)]
     max_lane = float(lanes["ship_qty"].max()) if not lanes.empty else 1.0
 
     for lane in lanes.itertuples(index=False):
@@ -746,13 +758,36 @@ def _build_belagavi_map(
         )
     )
 
-    def _add_hubs(rows: list[dict[str, object]], name: str, color: str, symbol: str) -> None:
+    def _add_hubs(
+        rows: list[dict[str, object]], name: str, color: str
+    ) -> None:
+        """Two-layer hub marker: soft halo underneath a bright core."""
+
+        if rows:
+            figure.add_trace(
+                go.Scattermap(
+                    lat=[row["lat"] for row in rows],
+                    lon=[row["lon"] for row in rows],
+                    mode="markers",
+                    marker=dict(
+                        size=32, color=color, symbol="circle", opacity=0.25
+                    ),
+                    hoverinfo="skip",
+                    showlegend=False,
+                    name="",
+                )
+            )
         figure.add_trace(
             go.Scattermap(
                 lat=[row["lat"] for row in rows],
                 lon=[row["lon"] for row in rows],
                 mode="markers+text",
-                marker=dict(size=23, color=color, symbol=symbol, opacity=0.96),
+                marker=dict(
+                    size=18,
+                    color=color,
+                    symbol="circle",
+                    opacity=0.98,
+                ),
                 text=[row["short"] for row in rows],
                 textposition="top center",
                 textfont=dict(size=11, color="#E5E7EB"),
@@ -767,13 +802,11 @@ def _build_belagavi_map(
         online_rows,
         f"Regional hub · online ({len(online_rows)})",
         HUB_ONLINE_COLOR,
-        "diamond",
     )
     _add_hubs(
         offline_rows,
         f"Regional hub · outage ({len(offline_rows)})",
         HUB_OFFLINE_COLOR,
-        "square",
     )
 
     def _store_rows(frame: pd.DataFrame) -> list[dict[str, object]]:
@@ -849,20 +882,6 @@ store_view = _store_network_view(store_risk)
 # ---------------------------------------------------------------------------
 # Module 1 & Module 2 presentation helpers
 # ---------------------------------------------------------------------------
-BIN_STATUS_ORDER: tuple[str, ...] = (
-    "Empty",
-    "Healthy fill",
-    "High fill >85%",
-    "Near expiry <5d",
-    "AUDIT_HOLD locked",
-)
-BIN_STATUS_COLORS: dict[str, str] = {
-    "Empty": "#1E293B",
-    "Healthy fill": "#0F766E",
-    "High fill >85%": "#F59E0B",
-    "Near expiry <5d": "#FB923C",
-    "AUDIT_HOLD locked": "#EF4444",
-}
 RISK_BAND_LABELS: tuple[str, ...] = (
     "Healthy (<0.50)",
     "Watch (0.50–0.85)",
@@ -873,19 +892,6 @@ RISK_BAND_COLORS = {
     "Watch (0.50–0.85)": "#F59E0B",
     "Healthy (<0.50)": "#14B8A6",
 }
-
-
-def _discrete_colorscale(colors: tuple[str, ...]) -> list[list[float | str]]:
-    """Build a sharp-edged Plotly colorscale for categorical heatmap values."""
-
-    stops: list[list[float | str]] = []
-    count = len(colors)
-    for index, color in enumerate(colors):
-        low = index / count
-        high = (index + 1) / count
-        stops.append([low, color])
-        stops.append([high - (1e-4 if index < count - 1 else 0.0), color])
-    return stops
 
 
 def _active_audit_locks() -> set[str]:
@@ -907,161 +913,61 @@ def _sync_audit_locks(bin_ids: tuple[str, ...], widget_key: str) -> None:
         locks[bin_id] = bin_id in selected
 
 
-def _compact_product(name: str, width: int = 14) -> str:
-    return name if len(name) <= width else f"{name[: width - 1]}…"
+def _apply_live_slotting(frame: pd.DataFrame, store_id: str) -> pd.DataFrame:
+    """Overlay simulated put-away writes on a single store's slotting frame."""
+
+    overrides = st.session_state.get(LIVE_SLOTTING_KEY, {}).get(
+        str(store_id), {}
+    )
+    if not overrides:
+        return frame
+
+    live = frame.copy()
+    for bin_id, values in overrides.items():
+        mask = live["bin_id"].astype(str) == str(bin_id)
+        if not mask.any():
+            continue
+        for column, value in values.items():
+            if column in live.columns:
+                live.loc[mask, column] = value
+    return live
 
 
-def _bin_status(
-    assigned: int, fill_rate: float, days_to_expiry: float | None, locked: bool
-) -> str:
-    if assigned <= 0:
-        return "Empty"
-    if locked:
-        return "AUDIT_HOLD locked"
-    if days_to_expiry is not None and not pd.isna(days_to_expiry):
-        if float(days_to_expiry) < 5:
-            return "Near expiry <5d"
-    if float(fill_rate) >= 85:
-        return "High fill >85%"
-    return "Healthy fill"
-
-
-def _slotting_heatmap(
+def _record_live_putaway(
     store_id: str,
-    slotting: pd.DataFrame,
-    locked_bins: set[str],
-) -> go.Figure:
-    """4 racks × 2 bays × 6 tiers operational bin heatmap."""
+    live_slotting: pd.DataFrame,
+    sku_id: str,
+    result: dict,
+) -> None:
+    """Persist a routed put-away as absolute per-bin override values."""
 
-    frame = slotting[slotting["store_id"].astype(str) == store_id]
-    lookup = {
-        (str(row.rack_id), int(row.tier), int(row.bay)): row
-        for row in frame.itertuples(index=False)
-    }
-    tier_order = [6, 5, 4, 3, 2, 1]
-    x_labels = [
-        f"{rack} · Bay {bay}"
-        for rack in ("R1", "R2", "R3", "R4")
-        for bay in (1, 2)
-    ]
+    overrides = st.session_state.setdefault(LIVE_SLOTTING_KEY, {})
+    store_overrides = overrides.setdefault(str(store_id), {})
 
-    z_values: list[list[float]] = []
-    customdata: list[list[list[str]]] = []
-    text: list[list[str]] = []
+    planned: list[tuple[str, dict[str, object]]] = []
+    for bin_key, qty_key in (
+        ("primary_bin_id", "primary_qty"),
+        ("overflow_bin_id", "overflow_qty"),
+    ):
+        bin_id = str(result.get(bin_key) or "")
+        quantity = int(result.get(qty_key) or 0)
+        if not bin_id or quantity <= 0:
+            continue
+        row = live_slotting[live_slotting["bin_id"].astype(str) == bin_id]
+        if row.empty:
+            continue
+        capacity = max(int(row.iloc[0]["max_unit_capacity"]), 1)
+        assigned = int(row.iloc[0]["assigned_qty"]) + quantity
+        values: dict[str, object] = {
+            "assigned_qty": assigned,
+            "fill_rate_pct": min(100.0, 100.0 * assigned / capacity),
+        }
+        if qty_key == "overflow_qty":
+            values["sku_id"] = str(sku_id)
+        planned.append((bin_id, values))
 
-    for tier in tier_order:
-        z_row: list[float] = []
-        hover_row: list[list[str]] = []
-        text_row: list[str] = []
-        for rack in ("R1", "R2", "R3", "R4"):
-            for bay in (1, 2):
-                row = lookup.get((rack, tier, bay))
-                if row is None:
-                    bin_id = f"{store_id}-{rack}-T{tier}-B{bay}"
-                    status = "Empty"
-                    product = "— empty bin —"
-                    assigned, capacity = 0, 0
-                    fill_rate = 0.0
-                    days_to_expiry = None
-                    confusion = 0.0
-                    locked = False
-                    bin_type = TIER_TYPES[tier]
-                else:
-                    bin_id = str(row.bin_id)
-                    assigned = int(row.assigned_qty)
-                    capacity = int(row.max_unit_capacity)
-                    fill_rate = float(row.fill_rate_pct)
-                    days_to_expiry = row.days_to_expiry
-                    confusion = float(row.neighbor_confusion_score)
-                    locked = bin_id in locked_bins
-                    status = _bin_status(
-                        assigned, fill_rate, days_to_expiry, locked
-                    )
-                    bin_type = str(row.bin_type)
-                    product = (
-                        product_label(str(row.sku_id))
-                        if assigned > 0
-                        else "— empty bin —"
-                    )
-
-                z_row.append(BIN_STATUS_ORDER.index(status) + 0.5)
-                hover_row.append(
-                    [
-                        bin_id,
-                        bin_type,
-                        product,
-                        f"{assigned:,} / {capacity:,}" if capacity else "0 / 0",
-                        f"{fill_rate:.1f}%",
-                        (
-                            f"{int(days_to_expiry)} d"
-                            if days_to_expiry is not None
-                            and not pd.isna(days_to_expiry)
-                            else "—"
-                        ),
-                        f"{confusion:.2f}",
-                        "LOCKED · blocked" if locked else "Clear",
-                    ]
-                )
-                text_row.append(_compact_product(product) if assigned else "")
-        z_values.append(z_row)
-        customdata.append(hover_row)
-        text.append(text_row)
-
-    figure = go.Figure(
-        go.Heatmap(
-            z=z_values,
-            x=x_labels,
-            y=[f"Tier {tier} · {TIER_TYPES[tier]}" for tier in tier_order],
-            zmin=0.0,
-            zmax=float(len(BIN_STATUS_ORDER)),
-            colorscale=_discrete_colorscale(
-                tuple(BIN_STATUS_COLORS[status] for status in BIN_STATUS_ORDER)
-            ),
-            xgap=3,
-            ygap=3,
-            customdata=customdata,
-            text=text,
-            texttemplate="%{text}",
-            textfont=dict(size=9, color="#F8FAFC"),
-            hovertemplate=(
-                "<b>%{customdata[0]}</b><br>"
-                "Bin type: %{customdata[1]}<br>"
-                "Product (1 bin = 1 SKU): %{customdata[2]}<br>"
-                "Assigned / Max 3D capacity: %{customdata[3]}<br>"
-                "Fill: %{customdata[4]}<br>"
-                "Days to expiry: %{customdata[5]}<br>"
-                "Neighbor confusion score: %{customdata[6]}<br>"
-                "AUDIT_HOLD: %{customdata[7]}"
-                "<extra></extra>"
-            ),
-            colorbar=dict(
-                orientation="h",
-                y=-0.16,
-                x=0.5,
-                xanchor="center",
-                len=0.86,
-                thickness=12,
-                tickvals=[
-                    index + 0.5 for index in range(len(BIN_STATUS_ORDER))
-                ],
-                ticktext=list(BIN_STATUS_ORDER),
-                tickfont=dict(color="#CBD5E1", size=11),
-                outlinewidth=0,
-            ),
-        )
-    )
-    figure.update_layout(
-        height=600,
-        margin=dict(l=10, r=10, t=30, b=90),
-        xaxis=dict(side="bottom", tickangle=0),
-        yaxis=dict(autorange="reversed"),
-    )
-    _base_layout(figure, height=600)
-    figure.update_layout(
-        margin=dict(l=10, r=10, t=30, b=90),
-        yaxis=dict(autorange="reversed"),
-    )
-    return figure
+    for bin_id, values in planned:
+        store_overrides.setdefault(bin_id, {}).update(values)
 
 
 def _phantom_scatter(frame: pd.DataFrame) -> go.Figure:
@@ -1271,22 +1177,45 @@ tab_kpi, tab_dispatch, tab_slotting, tab_phantom, tab_risk, tab_compare = st.tab
 with tab_kpi:
     st.subheader("Belagavi Distribution Network")
     st.caption(
-        "Teal lanes are the active FEFO shipments scaled by volume. Diamonds are "
-        "the 3 regional hubs (cyan = online, muted red = what-if outage); dark-store "
-        "circles are green when healthy and red when a material share of the "
-        "assortment is at stockout risk. Hover any marker for Belagavi zone, "
-        "stock, inbound FEFO units and Days of Cover."
+        "Glowing cyan circles are the 3 regional hubs (muted red during a "
+        "what-if outage). Teal lanes are the active FEFO shipments scaled by "
+        "volume; dark-store circles are green when healthy and red when a "
+        "material share of the assortment is at stockout risk. Focus a hub "
+        "below to isolate its outbound lanes, then hover any marker for "
+        "Belagavi zone, stock, inbound FEFO units and Days of Cover."
     )
     if risk_error:
         st.warning(
             "The stockout-risk overlay could not be scored for this scenario, so "
             f"all MFCs are shown as healthy. Reason: {risk_error}"
         )
+    hub_options = [
+        "All Hubs", *[hub_label(warehouse_id) for warehouse_id in warehouse_ids]
+    ]
+    hub_focus = st.segmented_control(
+        "Focus outbound FEFO lanes by regional hub",
+        hub_options,
+        default="All Hubs",
+        key="map_hub_focus",
+        help="All 3 hubs and 10 dark stores stay visible; only the selected "
+        "hub's outbound lanes are drawn.",
+    )
+    hub_focus_id = None
+    if hub_focus and hub_focus != "All Hubs":
+        hub_focus_id = next(
+            (
+                warehouse_id
+                for warehouse_id in warehouse_ids
+                if hub_label(warehouse_id) == hub_focus
+            ),
+            None,
+        )
     st.plotly_chart(
         _build_belagavi_map(
             lp_dispatch,
             store_view,
             tuple(active_overrides["disabled_warehouses"]),
+            hub_focus=hub_focus_id,
         ),
         width="stretch",
         config={"displayModeBar": False, "scrollZoom": True},
@@ -1514,7 +1443,8 @@ with tab_slotting:
         "bins. Heavy FMCG stays on the JUMBO_FLOOR and GROUND_PICK tiers, "
         "lightweight Lay's goes to UPPER_REACH, and look-alike pairs (Parle-G, "
         "Maggi, Tata Salt) are never adjacent. Tier 6 is reserved for "
-        "TOP_OVERFLOW. Hover any bin for its full 3D slotting card."
+        "TOP_OVERFLOW. Switch between the 4-rack front elevation and the "
+        "interactive 3D isometric scene, then hover or lock any bin."
     )
 
     if mfc_data is None:
@@ -1534,9 +1464,12 @@ with tab_slotting:
         )
         st.caption(mfc_data.detail)
 
-        store_slotting = mfc_data.slotting_plan[
-            mfc_data.slotting_plan["store_id"].astype(str) == slotting_store
-        ]
+        store_slotting = _apply_live_slotting(
+            mfc_data.slotting_plan[
+                mfc_data.slotting_plan["store_id"].astype(str) == slotting_store
+            ],
+            slotting_store,
+        )
         locked_bins = _active_audit_locks()
         occupied_bins = store_slotting[
             store_slotting["sku_id"].astype(str).str.len() > 0
@@ -1568,11 +1501,37 @@ with tab_slotting:
             "Bright red bins are locked for audit and cannot receive put-away."
         )
 
-        st.plotly_chart(
-            _slotting_heatmap(slotting_store, store_slotting, locked_bins),
-            width="stretch",
-            config={"displayModeBar": False},
-        )
+        rack_view = st.segmented_control(
+            "Rack Visualization",
+            ["Rack Elevation View", "3D Isometric View"],
+            default="Rack Elevation View",
+            key="rack_view_mode",
+        ) or "Rack Elevation View"
+
+        if rack_view == "3D Isometric View":
+            st.plotly_chart(
+                isometric_figure(
+                    slotting_store, store_slotting, locked_bins, product_label
+                ),
+                width="stretch",
+                config={"displayModeBar": False},
+            )
+            st.caption(
+                "Drag to orbit the 4-rack scene. Hover any bin for its full 3D "
+                "slotting card; bright red cuboids are locked for audit."
+            )
+        else:
+            st.markdown(
+                rack_elevation_html(
+                    slotting_store, store_slotting, locked_bins, product_label
+                ),
+                unsafe_allow_html=True,
+            )
+            st.caption(
+                "Physical front elevation · 4 separated racks × 6 tiers × 2 "
+                "bays. Teal bars are healthy fill, amber is >85% full, orange "
+                "is under 5 days to expiry and bright red is AUDIT_HOLD."
+            )
 
         st.divider()
         st.subheader("Simulate Incoming Put-Away")
@@ -1610,8 +1569,8 @@ with tab_slotting:
                 f"**{default_qty:,} units** of **{product_label(default_sku)}**."
             )
 
-        pick_col, qty_col, button_col = st.columns(
-            [2.4, 1, 1], vertical_alignment="bottom"
+        pick_col, qty_col, button_col, reset_col = st.columns(
+            [2.2, 0.9, 1.05, 0.85], vertical_alignment="bottom"
         )
         putaway_sku = pick_col.selectbox(
             "Incoming FMCG product",
@@ -1634,16 +1593,35 @@ with tab_slotting:
             width="stretch",
             key=f"route_putaway_{slotting_store}",
         )
+        reset_clicked = reset_col.button(
+            "Reset Rack",
+            width="stretch",
+            key=f"reset_rack_{slotting_store}",
+            help="Clear this MFC's simulated put-away writes and restore the "
+            "engine's original slotting.",
+        )
         st.caption(default_note)
 
+        if reset_clicked:
+            st.session_state.get(LIVE_SLOTTING_KEY, {}).pop(
+                str(slotting_store), None
+            )
+            st.session_state.pop(f"putaway_result_{slotting_store}", None)
+            st.rerun()
+
         if route_clicked:
-            st.session_state[f"putaway_result_{slotting_store}"] = route_putaway(
-                mfc_data.slotting_plan,
+            result = route_putaway(
+                store_slotting,
                 slotting_store,
                 putaway_sku,
                 putaway_qty,
                 locked_bins=_active_audit_locks(),
             )
+            st.session_state[f"putaway_result_{slotting_store}"] = result
+            _record_live_putaway(
+                slotting_store, store_slotting, putaway_sku, result
+            )
+            st.rerun()
 
         putaway_result = st.session_state.get(
             f"putaway_result_{slotting_store}"
