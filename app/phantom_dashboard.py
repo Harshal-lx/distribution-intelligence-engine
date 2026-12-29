@@ -22,7 +22,7 @@ if str(ROOT) not in sys.path:
 from src.phantom_detection.config import build_paths, currency_symbol, load_config  # noqa: E402
 from src.phantom_detection.survival_features import FEATURE_COLUMNS  # noqa: E402
 
-st.set_page_config(page_title="Phantom Inventory Audit Console", page_icon="📦", layout="wide")
+st.set_page_config(page_title="Phantom Inventory Audit Console", page_icon=":material/radar:", layout="wide")
 
 CONFIG_PATH = ROOT / "config.yaml"
 
@@ -53,7 +53,7 @@ symbol = currency_symbol(config)
 k_default = int(config["phantom_detection"]["daily_audit_capacity_k"])
 threshold = float(config["phantom_detection"]["audit_hold_threshold"])
 
-st.title("📦 Phantom Inventory & Misplacement Detection")
+st.title("Phantom Inventory & Misplacement Detection")
 st.caption(
     "Camera-free phantom stock detection: Poisson zero-sale survival, calibrated LightGBM, "
     "SHAP reasons, revenue-at-risk audit queue and AUDIT_HOLD flags."

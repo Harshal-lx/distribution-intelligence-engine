@@ -6,19 +6,19 @@ Run from the project root with::
 
 The app loads the project parquet files once (cached), maps the opaque simulation
 IDs onto real Belagavi hubs, dark stores and Indian FMCG products, and lets an
-executive flex the network in the sidebar. Results are compared across six tabs:
+executive flex the network from the top-right What-If Simulator popover. Results
+are organized into five sidebar-navigated pages:
 
-1. the live network map + KPIs,
-2. the FEFO dispatch plan,
-3. the Dark Store rack elevation / 3D isometric slotting view + put-away
-   simulator (Module 1),
-4. the Phantom Inventory Radar + cycle-count audit queue (Module 2),
-5. the risk/forecast explorer,
-6. a scenario comparison table.
+1. System Overview — executive landing page and closed-loop architecture,
+2. Belagavi Network — live network map, KPIs and FEFO dispatch plan,
+3. 2.5D Dark Store Twin — rack elevation / 3D isometric slotting view +
+   put-away simulator (Module 1),
+4. Phantom Radar — Phantom Inventory Radar + cycle-count audit queue (Module 2),
+5. Forecasts & Benchmarks — risk alerts, forecast explorer and scenario table.
 
 Modules 1 and 2 read their four parquet contracts from ``paths.outputs_dir`` when
 present and otherwise fall back to a deterministic, schema-matched preview
-(``mfc_preview``), so the tab never renders empty while the engines land.
+(``mfc_preview``), so the pages never render empty while the engines land.
 """
 
 from __future__ import annotations
@@ -106,7 +106,7 @@ KPI_DISPLAY = {
 
 st.set_page_config(
     page_title="Belagavi Operations Control Tower",
-    page_icon="📦",
+    page_icon=":material/monitoring:",
     layout="wide",
     initial_sidebar_state="expanded",
 )
@@ -344,10 +344,32 @@ def _helper_caption() -> str:
         '<div class="tower-subtitle">'
         "FEFO batch dispatch vs. naive allocation across the "
         "<strong>Belagavi cluster</strong> — three regional hubs feeding ten "
-        "dark-store MFCs. Hover the map for live cover, click the sidebar to "
-        "stress-test demand, freight and hub outages."
+        "dark-store MFCs. Use the <strong>What-If Simulator</strong> in the "
+        "top header to stress-test demand, freight and hub outages."
         "</div>"
     )
+
+
+def _page_header(
+    eyebrow: str,
+    title_html: str,
+    subtitle: str,
+    caption: str | None = None,
+) -> None:
+    """Render a consistent page title block across all five pages."""
+
+    st.markdown(
+        f'<div class="tower-eyebrow">{eyebrow}</div>', unsafe_allow_html=True
+    )
+    st.markdown(
+        f'<div class="tower-title">{title_html}</div>', unsafe_allow_html=True
+    )
+    st.markdown(
+        f'<div class="tower-subtitle">{subtitle}</div>',
+        unsafe_allow_html=True,
+    )
+    if caption:
+        st.caption(caption)
 
 
 # ---------------------------------------------------------------------------
@@ -398,80 +420,90 @@ def product_label(sku_id: str) -> str:
 optimization_config = config["optimization"]
 
 # ---------------------------------------------------------------------------
-# Sidebar — what-if controls
+# Top header bar — What-If Simulator popover + active scenario chips
 # ---------------------------------------------------------------------------
-with st.sidebar:
-    st.markdown('<div class="tower-eyebrow">Control Tower</div>', unsafe_allow_html=True)
-    st.title("What-If Controls")
-    st.caption(
-        "Belagavi cluster · 3 regional hubs · 10 MFCs. "
-        "Flex the network, then re-optimize both plans."
-    )
+header_left, header_right = st.columns(
+    [4.8, 1.45], vertical_alignment="center"
+)
 
-    demand_multiplier = st.slider(
-        "Demand Multiplier",
-        min_value=0.5,
-        max_value=2.0,
-        value=1.0,
-        step=0.1,
-        help="Scales every forecast quantile. 1.3 simulates a +30% demand spike.",
-    )
-    disabled_warehouses = st.multiselect(
-        "Simulate Warehouse Outage",
-        options=warehouse_ids,
-        default=[],
-        format_func=lambda warehouse_id: f"{hub_label(warehouse_id)} · {warehouse_id}",
-        placeholder="All 3 regional hubs online",
-        help="Selected warehouses are forced to zero on-hand stock.",
-    )
-    transport_cost_multiplier = st.slider(
-        "Transport Cost Multiplier",
-        min_value=0.5,
-        max_value=2.0,
-        value=1.0,
-        step=0.1,
-        help="Scales every lane's cost per unit. 1.2 simulates +20% freight.",
-    )
-
-    with st.expander("Advanced penalty weights"):
-        override_alpha = st.checkbox("Override shortage penalty α", value=False)
-        alpha_value = st.number_input(
-            "Shortage penalty α (₹/unit)",
-            min_value=0.0,
-            value=float(optimization_config["shortage_penalty_alpha"]),
-            step=5.0,
-            disabled=not override_alpha,
-        )
-        override_beta = st.checkbox("Override expiry penalty β", value=False)
-        beta_value = st.number_input(
-            "Expiry penalty β (₹/unit)",
-            min_value=0.0,
-            value=float(optimization_config["expiry_penalty_beta"]),
-            step=5.0,
-            disabled=not override_beta,
+with header_right:
+    with st.popover(
+        "What-If Simulator",
+        icon=":material/tune:",
+        use_container_width=False,
+    ):
+        st.markdown("**What-If Controls**")
+        st.caption(
+            "Belagavi cluster · 3 regional hubs · 10 MFCs. "
+            "Flex the network, then re-optimize both plans."
         )
 
-    shortage_penalty_alpha = alpha_value if override_alpha else None
-    expiry_penalty_beta = beta_value if override_beta else None
+        demand_multiplier = st.slider(
+            "Demand Multiplier",
+            min_value=0.5,
+            max_value=2.0,
+            value=1.0,
+            step=0.1,
+            help="Scales every forecast quantile. 1.3 simulates a +30% demand spike.",
+        )
+        disabled_warehouses = st.multiselect(
+            "Simulate Warehouse Outage",
+            options=warehouse_ids,
+            default=[],
+            format_func=lambda warehouse_id: f"{hub_label(warehouse_id)} · {warehouse_id}",
+            placeholder="All 3 regional hubs online",
+            help="Selected warehouses are forced to zero on-hand stock.",
+        )
+        transport_cost_multiplier = st.slider(
+            "Transport Cost Multiplier",
+            min_value=0.5,
+            max_value=2.0,
+            value=1.0,
+            step=0.1,
+            help="Scales every lane's cost per unit. 1.2 simulates +20% freight.",
+        )
 
-    st.divider()
-    run_clicked = st.button(
-        "Run Optimization",
-        type="primary",
-        width="stretch",
-        help="Re-solve the FEFO LP and naive baseline for this scenario.",
-    )
+        with st.expander("Advanced penalty weights"):
+            override_alpha = st.checkbox(
+                "Override shortage penalty α", value=False
+            )
+            alpha_value = st.number_input(
+                "Shortage penalty α (₹/unit)",
+                min_value=0.0,
+                value=float(optimization_config["shortage_penalty_alpha"]),
+                step=5.0,
+                disabled=not override_alpha,
+            )
+            override_beta = st.checkbox(
+                "Override expiry penalty β", value=False
+            )
+            beta_value = st.number_input(
+                "Expiry penalty β (₹/unit)",
+                min_value=0.0,
+                value=float(optimization_config["expiry_penalty_beta"]),
+                step=5.0,
+                disabled=not override_beta,
+            )
 
-    controls = (
-        round(float(demand_multiplier), 2),
-        tuple(disabled_warehouses),
-        round(float(transport_cost_multiplier), 2),
-        shortage_penalty_alpha,
-        expiry_penalty_beta,
-    )
+        shortage_penalty_alpha = alpha_value if override_alpha else None
+        expiry_penalty_beta = beta_value if override_beta else None
 
-    st.divider()
-    st.caption("Active scenario")
+        st.divider()
+        run_clicked = st.button(
+            "Run Optimization",
+            type="primary",
+            icon=":material/play_arrow:",
+            width="stretch",
+            help="Re-solve the FEFO LP and naive baseline for this scenario.",
+        )
+
+controls = (
+    round(float(demand_multiplier), 2),
+    tuple(disabled_warehouses),
+    round(float(transport_cost_multiplier), 2),
+    shortage_penalty_alpha,
+    expiry_penalty_beta,
+)
 
 if run_clicked or "scenario" not in st.session_state:
     try:
@@ -484,7 +516,7 @@ if run_clicked or "scenario" not in st.session_state:
         st.session_state["scenario_controls"] = controls
     except Exception as exc:  # pragma: no cover - defensive UI path
         if "scenario" in st.session_state:
-            st.sidebar.error(f"Scenario failed: {exc}")
+            st.error(f"Scenario failed: {exc}")
         else:
             st.error(f"Could not run the scenario: {exc}")
             st.stop()
@@ -493,32 +525,41 @@ scenario = st.session_state["scenario"]
 scenario_stale = st.session_state.get("scenario_controls") != controls
 active_overrides = scenario["overrides"]
 
-with st.sidebar:
-    outage_label = (
-        ", ".join(
-            f"{hub_label(warehouse_id)} ({warehouse_id})"
-            for warehouse_id in active_overrides["disabled_warehouses"]
-        )
-        if active_overrides["disabled_warehouses"]
-        else "All hubs online"
+outage_label = (
+    ", ".join(
+        f"{hub_label(warehouse_id)} ({warehouse_id})"
+        for warehouse_id in active_overrides["disabled_warehouses"]
     )
+    if active_overrides["disabled_warehouses"]
+    else "All hubs online"
+)
+active_scenario_chips = (
+    f'<span class="scenario-chip">Demand ×{active_overrides["demand_multiplier"]:.1f}</span>'
+    f'<span class="scenario-chip">Freight ×{active_overrides["transport_cost_multiplier"]:.1f}</span>'
+    f'<span class="scenario-chip">Outage: {outage_label}</span>'
+)
+
+with header_left:
     st.markdown(
         f"""
-        <span class="scenario-chip">Demand ×{active_overrides["demand_multiplier"]:.1f}</span>
-        <span class="scenario-chip">Freight ×{active_overrides["transport_cost_multiplier"]:.1f}</span>
-        <span class="scenario-chip">Outage: {outage_label}</span>
+        <div class="tower-banner">
+            <div class="banner-left">
+                <span class="pulse-dot"></span>
+                <span class="banner-text">LIVE · BELAGAVI CLUSTER</span>
+            </div>
+            <div class="banner-right">
+                {active_scenario_chips}
+            </div>
+        </div>
         """,
         unsafe_allow_html=True,
-    )
-    st.caption(
-        f"α = ₹{active_overrides['shortage_penalty_alpha']:,.0f}/unit · "
-        f"β = ₹{active_overrides['expiry_penalty_beta']:,.0f}/unit"
     )
 
 if scenario_stale:
     st.info(
-        "Sidebar controls changed. Click **Run Optimization** to refresh the "
-        "results (the tables below still show the last solved scenario)."
+        "What-If controls changed. Click **Run Optimization** in the What-If "
+        "Simulator to refresh the results (the pages still show the last solved "
+        "scenario)."
     )
 
 lp_kpis = scenario["lp_kpis"]
@@ -528,8 +569,8 @@ lp_dispatch = scenario["lp_dispatch"]
 baseline_dispatch = scenario["baseline_dispatch"]
 reference_date = pd.Timestamp(scenario["reference_date"])
 
-# Risk powers both the Tab-1 map markers and the Tab-3 explorer, so score it
-# once per scenario instead of recomputing it inside a single tab.
+# Risk powers both the network map markers and the forecast explorer, so score
+# it once per scenario instead of recomputing it inside a single page.
 risk_bundle: dict[str, pd.DataFrame] | None = None
 risk_error: str | None = None
 try:
@@ -1039,12 +1080,12 @@ def _phantom_scatter(frame: pd.DataFrame) -> go.Figure:
         height=460,
         legend=dict(title="Risk band"),
         xaxis=dict(range=[0, max(float(plot["days_since_last_pick"].max()) + 0.8, 3.0)]),
-        yaxis=dict(range=[0, 1.0]),
+        yaxis=dict(range=[-0.05, 1.15]),
     )
     _base_layout(figure, height=460)
     figure.update_layout(
         xaxis=dict(range=[0, max(float(plot["days_since_last_pick"].max()) + 0.8, 3.0)]),
-        yaxis=dict(range=[0, 1.0]),
+        yaxis=dict(range=[-0.05, 1.15]),
     )
     return figure
 
@@ -1100,7 +1141,7 @@ def _putaway_card(result: dict) -> str:
     return f"""
     <div class="putaway-card">
         <div class="putaway-head">
-            <span class="putaway-title">🧭 Put-Away Routed</span>
+            <span class="putaway-title">Put-Away Routed</span>
             <span class="putaway-flag {flag_class}">Overflow {flag_text}</span>
         </div>
         <div class="putaway-sub">{product} · {result['sku_id']} ·
@@ -1115,7 +1156,7 @@ def _putaway_card(result: dict) -> str:
             <div class="putaway-stat"><span>Overflow quantity</span>
                 <strong>{overflow_line}</strong></div>
             <div class="putaway-stat"><span>Single-SKU purity</span>
-                <strong>{'✓ preserved' if result['single_sku_purity'] else '✗ mixed'}</strong></div>
+                <strong>{'Preserved' if result['single_sku_purity'] else 'Mixed'}</strong></div>
             {unplaced_row}
         </div>
         <div class="putaway-note">{result['message']}</div>
@@ -1124,60 +1165,21 @@ def _putaway_card(result: dict) -> str:
 
 
 # ---------------------------------------------------------------------------
-# Control Tower header
+# Page functions & sidebar-navigated multipage app
 # ---------------------------------------------------------------------------
-banner_text = (
-    f"LIVE • BELAGAVI CLUSTER • {len(warehouse_ids)} REGIONAL HUBS"
-    f" • {len(store_ids)} MFCs"
-)
-st.markdown(
-    f"""
-    <div class="tower-banner">
-        <div class="banner-left">
-            <span class="pulse-dot"></span>
-            <span class="banner-text">{banner_text}</span>
-        </div>
-        <div class="banner-right">
-            <span class="banner-chip live">FEFO optimizer online</span>
-            <span class="banner-chip">Ref {reference_date:%d %b %Y}</span>
-            <span class="banner-chip">Plotly · Carto Dark</span>
-        </div>
-    </div>
-    """,
-    unsafe_allow_html=True,
-)
-st.markdown(
-    '<div class="tower-eyebrow">Operations Control Tower</div>',
-    unsafe_allow_html=True,
-)
-st.markdown(
-    '<div class="tower-title">Belagavi <span class="accent">Quick-Commerce</span> '
-    "Network</div>",
-    unsafe_allow_html=True,
-)
-st.markdown(_helper_caption(), unsafe_allow_html=True)
-st.caption(
-    f"{CONTROL_TOWER_NAME} · reference date {reference_date:%d %b %Y} · "
-    f"{len(lp_dispatch):,} FEFO shipment rows · "
-    f"{len(warehouse_ids)} hubs · {len(store_ids)} MFCs · {len(sku_ids)} SKUs"
-)
+def page_belagavi_network() -> None:
+    """Belagavi Network — map, hub filter, KPIs, charts and dispatch plan."""
 
-tab_kpi, tab_dispatch, tab_slotting, tab_phantom, tab_risk, tab_compare = st.tabs(
-    [
-        "🗺️ Belagavi Network & KPIs",
-        "🚚 Dispatch Plan (FEFO)",
-        "🏗️ Dark Store 3D Slotting",
-        "👻 Phantom Inventory Radar",
-        "🚨 Risk & Forecast Explorer",
-        "🧮 Scenario Comparison",
-    ]
-)
-
-
-# ---------------------------------------------------------------------------
-# Tab 1 — Executive KPIs
-# ---------------------------------------------------------------------------
-with tab_kpi:
+    _page_header(
+        "MODULE 00 · MACRO DISTRIBUTION",
+        'Belagavi <span class="accent">Network</span>',
+        "Dark-map visibility across the Belagavi cluster, the one-click hub "
+        "filter, executive KPIs and cost/waste charts, plus the batch-level "
+        "FEFO dispatch plan with CSV export.",
+        f"{CONTROL_TOWER_NAME} · reference date {reference_date:%d %b %Y} · "
+        f"{len(lp_dispatch):,} FEFO shipment rows · "
+        f"{len(warehouse_ids)} hubs · {len(store_ids)} MFCs · {len(sku_ids)} SKUs",
+    )
     st.subheader("Belagavi Distribution Network")
     st.caption(
         "Glowing cyan circles are the 3 regional hubs (muted red during a "
@@ -1316,10 +1318,7 @@ with tab_kpi:
         st.plotly_chart(_base_layout(units_fig), width="stretch")
 
 
-# ---------------------------------------------------------------------------
-# Tab 2 — Dispatch plan
-# ---------------------------------------------------------------------------
-with tab_dispatch:
+    st.divider()
     st.subheader("FEFO Dispatch Plan")
     st.caption(
         "Shipments honour batch shelf life, route capacity and store headroom. "
@@ -1398,10 +1397,11 @@ with tab_dispatch:
         },
     )
     st.download_button(
-        "⬇️ Download dispatch plan (CSV)",
+        "Download dispatch plan (CSV)",
         data=filtered_display.to_csv(index=False).encode("utf-8"),
         file_name="belagavi_fefo_dispatch_plan.csv",
         mime="text/csv",
+        icon=":material/download:",
         width="stretch",
     )
 
@@ -1436,10 +1436,18 @@ with tab_dispatch:
         st.plotly_chart(_base_layout(warehouse_fig, height=380), width="stretch")
 
 
-# ---------------------------------------------------------------------------
-# Tab 3 — Dark Store 3D slotting & put-away (Module 1)
-# ---------------------------------------------------------------------------
-with tab_slotting:
+def page_dark_store_twin() -> None:
+    """2.5D Dark Store Twin — rack elevation/3D view + live put-away."""
+
+    _page_header(
+        "MODULE 01 · MESO SLOTTING",
+        '2.5D <span class="accent">Dark Store Twin</span>',
+        "A capacity-aware physical twin of every Belagavi dark-store MFC: "
+        "4 racks × 6 tiers × 2 bays, heavy-item floor rules, single-SKU purity, "
+        "look-alike separation and overflow-safe put-away.",
+        f"{CONTROL_TOWER_NAME} · reference date {reference_date:%d %b %Y} · "
+        f"{len(warehouse_ids)} hubs · {len(store_ids)} MFCs · {len(sku_ids)} SKUs",
+    )
     st.subheader("Dark Store 3D Slotting & Put-Away")
     st.caption(
         "Every MFC is modelled as 4 racks × 6 tiers × 2 bays = 48 physical "
@@ -1496,7 +1504,7 @@ with tab_slotting:
             "AUDIT_HOLD Locks",
             f"{len(store_locks)}",
             help="Locked bins in this MFC. Shared live with the Phantom "
-            "Inventory Radar tab through session state.",
+            "Radar page through session state.",
             border=True,
         )
         st.caption(
@@ -1697,10 +1705,18 @@ with tab_slotting:
                 )
 
 
-# ---------------------------------------------------------------------------
-# Tab 4 — Phantom inventory radar & audit queue (Module 2)
-# ---------------------------------------------------------------------------
-with tab_phantom:
+def page_phantom_radar() -> None:
+    """Phantom Radar — camera-free phantom detection + AUDIT_HOLD queue."""
+
+    _page_header(
+        "MODULE 02 · MICRO PHANTOM INVENTORY",
+        'Phantom <span class="accent">Radar</span>',
+        "Camera-free ghost-stock detection from Poisson zero-sale survival "
+        "and LightGBM + SHAP risk scoring, ranked into a revenue-at-risk audit "
+        "queue with closed-loop AUDIT_HOLD bin locks.",
+        f"{CONTROL_TOWER_NAME} · reference date {reference_date:%d %b %Y} · "
+        f"{len(store_ids)} MFCs · {len(sku_ids)} SKUs · threshold {AUDIT_RISK_THRESHOLD:.2f}",
+    )
     st.subheader("Phantom Inventory Radar & Audit Queue")
     st.caption(
         "Ghost stock = book stock with no picks. The Poisson zero-sale "
@@ -1862,9 +1878,9 @@ with tab_phantom:
         st.divider()
         st.markdown("**Closed-loop AUDIT_HOLD control**")
         st.caption(
-            "Lock or clear any bin. Locked bins turn bright red in the Dark "
-            "Store 3D Slotting tab and are immediately blocked from receiving "
-            "put-away — the two modules share one session state."
+            "Lock or clear any bin. Locked bins turn bright red in the "
+            "2.5D Dark Store Twin page and are immediately blocked from "
+            "receiving put-away — the two modules share one session state."
         )
         bin_products = dict(
             zip(
@@ -1895,10 +1911,18 @@ with tab_phantom:
         )
 
 
-# ---------------------------------------------------------------------------
-# Tab 5 — Risk alerts & forecast explorer
-# ---------------------------------------------------------------------------
-with tab_risk:
+def page_forecasts_benchmarks() -> None:
+    """Forecasts & Benchmarks — risk alerts, forecast explorer, comparison."""
+
+    _page_header(
+        "DEMAND INTELLIGENCE · BENCHMARKS",
+        'Forecasts &amp; <span class="accent">Benchmarks</span>',
+        "Operational risk alerts, a 30-day sales history paired with the "
+        "7-day XGBoost scenario forecast, and the full six-KPI FEFO LP vs. "
+        "Naive Baseline comparison.",
+        f"{CONTROL_TOWER_NAME} · reference date {reference_date:%d %b %Y} · "
+        f"{len(warehouse_ids)} hubs · {len(store_ids)} MFCs · {len(sku_ids)} SKUs",
+    )
     st.subheader("Risk Alerts")
     scenario_forecasts = scenario["forecasts"]
     if risk_bundle is None:
@@ -2173,10 +2197,7 @@ with tab_risk:
             )
 
 
-# ---------------------------------------------------------------------------
-# Tab 6 — Scenario comparison table
-# ---------------------------------------------------------------------------
-with tab_compare:
+    st.divider()
     st.subheader("Scenario Comparison")
     st.caption(
         "All six KPIs side by side. Delta = FEFO LP − Naive Baseline; "
@@ -2229,10 +2250,11 @@ with tab_compare:
         )
 
     st.download_button(
-        "⬇️ Download scenario comparison (CSV)",
+        "Download scenario comparison (CSV)",
         data=comparison_df.to_csv(index=False).encode("utf-8"),
         file_name="scenario_comparison.csv",
         mime="text/csv",
+        icon=":material/download:",
         width="stretch",
     )
 
@@ -2252,3 +2274,231 @@ with tab_compare:
             "reference_date": f"{reference_date:%Y-%m-%d}",
         }
     )
+
+
+def _module_card(
+    eyebrow: str,
+    title: str,
+    copy_html: str,
+    tags: tuple[str, ...],
+) -> str:
+    """Glassmorphism card for one module in the closed-loop architecture."""
+
+    tag_html = "".join(f"<span>{tag}</span>" for tag in tags)
+    return f"""
+    <div class="module-card">
+        <div class="module-eyebrow">{eyebrow}</div>
+        <div class="module-title">{title}</div>
+        <div class="module-copy">{copy_html}</div>
+        <div class="module-tags">{tag_html}</div>
+    </div>
+    """
+
+
+def page_system_overview() -> None:
+    """Executive landing page — 30-second overview of the control tower."""
+
+    _page_header(
+        "CONTROL TOWER · EXECUTIVE OVERVIEW",
+        'System <span class="accent">Overview</span>',
+        "A closed-loop distribution intelligence engine for the Belagavi "
+        "quick-commerce cluster: macro FEFO routing, meso dark-store slotting "
+        "and micro phantom-inventory detection working from one shared scenario.",
+        f"{CONTROL_TOWER_NAME} · reference date {reference_date:%d %b %Y} · "
+        f"scenario {outage_label}",
+    )
+
+    objective_saved = float(baseline_kpis["total_objective_cost"]) - float(
+        lp_kpis["total_objective_cost"]
+    )
+    fill_rate = float(lp_kpis["fill_rate_pct"])
+    baseline_fill_rate = float(baseline_kpis["fill_rate_pct"])
+    expiry_baseline = float(baseline_kpis["total_expiry_waste_units"])
+    expiry_lp = float(lp_kpis["total_expiry_waste_units"])
+    expiry_reduction_pct = (
+        100.0 * (expiry_baseline - expiry_lp) / expiry_baseline
+        if expiry_baseline > 0
+        else 0.0
+    )
+    active_audit_locks = len(_active_audit_locks())
+
+    kpi_cols = st.columns(4)
+    kpi_cols[0].metric(
+        "Total Objective Cost Saved vs Naive",
+        f"₹{objective_saved:,.0f}",
+        help=(
+            f"Naive Baseline ₹{float(baseline_kpis['total_objective_cost']):,.0f} "
+            f"minus FEFO LP ₹{float(lp_kpis['total_objective_cost']):,.0f} "
+            "for the active scenario."
+        ),
+        border=True,
+    )
+    kpi_cols[1].metric(
+        "Fill Rate %",
+        f"{fill_rate:,.1f}%",
+        delta=f"{fill_rate - baseline_fill_rate:+.1f} pts vs naive",
+        delta_color="normal",
+        help=f"Naive Baseline fill rate: {baseline_fill_rate:,.1f}%.",
+        border=True,
+    )
+    kpi_cols[2].metric(
+        "Expiry Waste Reduction %",
+        f"{expiry_reduction_pct:,.1f}%",
+        help=(
+            f"FEFO LP expiry waste {expiry_lp:,.0f} units vs Naive "
+            f"Baseline {expiry_baseline:,.0f} units."
+        ),
+        border=True,
+    )
+    kpi_cols[3].metric(
+        "Active Phantom AUDIT_HOLD Locks",
+        f"{active_audit_locks:,}",
+        help=(
+            "Session-synced AUDIT_HOLD bins across all dark stores. Locked "
+            "bins stay blocked from put-away across page switches."
+        ),
+        border=True,
+    )
+
+    st.markdown(
+        '<div class="section-eyebrow">CLOSED-LOOP ARCHITECTURE</div>',
+        unsafe_allow_html=True,
+    )
+    card_cols = st.columns(3)
+    cards = (
+        (
+            "MODULE 00 · MACRO",
+            "FEFO Distribution Engine",
+            "XGBoost forecasts 7-day demand, then PuLP Linear Programming "
+            "routes expiry-aware batches across Belagavi's 3 hubs to 10 dark "
+            "stores with zero expired-in-transit units.",
+            ("XGBoost", "PuLP LP", "FEFO"),
+        ),
+        (
+            "MODULE 01 · MESO",
+            "3D Capacity-Aware Slotting",
+            "4-rack × 6-tier bin geometry with heavy-item floor rules, "
+            "single-SKU purity, look-alike separation and overflow-safe "
+            "put-away into empty TOP_OVERFLOW bins.",
+            ("4 × 6 Geometry", "Purity Rules", "Overflow Safe"),
+        ),
+        (
+            "MODULE 02 · MICRO",
+            "Phantom Inventory Radar",
+            "Camera-free Poisson zero-sale survival "
+            "(<code>P<sub>zero</sub> = e<sup>−λt</sup></code>), LightGBM + "
+            "SHAP risk scoring, revenue-at-risk audit queues and closed-loop "
+            "<code>AUDIT_HOLD</code> bin locking.",
+            ("Poisson Survival", "LightGBM + SHAP", "AUDIT_HOLD"),
+        ),
+    )
+    for column, (eyebrow, title, copy_html, tags) in zip(
+        card_cols, cards, strict=True
+    ):
+        column.markdown(
+            _module_card(eyebrow, title, copy_html, tags),
+            unsafe_allow_html=True,
+        )
+
+    st.markdown(
+        '<div class="section-eyebrow">HOW TO EXPLORE THIS CONTROL TOWER</div>',
+        unsafe_allow_html=True,
+    )
+    st.markdown(
+        """
+        <div class="explore-strip">
+            <div class="explore-step">
+                <span class="explore-index">01</span>
+                <div>
+                    <div class="explore-title">Belagavi Network</div>
+                    <div class="explore-copy">Dark map with hub filter,
+                    executive KPIs, cost/waste charts and FEFO dispatch plan.</div>
+                </div>
+            </div>
+            <div class="explore-step">
+                <span class="explore-index">02</span>
+                <div>
+                    <div class="explore-title">2.5D Dark Store Twin</div>
+                    <div class="explore-copy">Rack elevation / 3D isometric
+                    slotting view and live put-away simulator.</div>
+                </div>
+            </div>
+            <div class="explore-step">
+                <span class="explore-index">03</span>
+                <div>
+                    <div class="explore-title">Phantom Radar</div>
+                    <div class="explore-copy">Phantom risk scatter, revenue-at-risk
+                    cycle-count queue and shared AUDIT_HOLD locks.</div>
+                </div>
+            </div>
+            <div class="explore-step">
+                <span class="explore-index">04</span>
+                <div>
+                    <div class="explore-title">Forecasts &amp; Benchmarks</div>
+                    <div class="explore-copy">Risk alerts, 30-day sales vs.
+                    7-day XGBoost forecast and 6-KPI scenario comparison.</div>
+                </div>
+            </div>
+        </div>
+        """,
+        unsafe_allow_html=True,
+    )
+    st.caption(
+        "Use the What-If Simulator in the top-right header to change demand, "
+        "freight or hub availability, then click Run Optimization. Every page "
+        "shares the same scenario, live slotting overrides and AUDIT_HOLD locks."
+    )
+
+
+navigation = st.navigation(
+    [
+        st.Page(
+            page_system_overview,
+            title="System Overview",
+            icon=":material/dashboard:",
+            url_path="system-overview",
+            default=True,
+        ),
+        st.Page(
+            page_belagavi_network,
+            title="Belagavi Network",
+            icon=":material/hub:",
+            url_path="belagavi-network",
+        ),
+        st.Page(
+            page_dark_store_twin,
+            title="2.5D Dark Store Twin",
+            icon=":material/warehouse:",
+            url_path="dark-store-twin",
+        ),
+        st.Page(
+            page_phantom_radar,
+            title="Phantom Radar",
+            icon=":material/radar:",
+            url_path="phantom-radar",
+        ),
+        st.Page(
+            page_forecasts_benchmarks,
+            title="Forecasts & Benchmarks",
+            icon=":material/monitoring:",
+            url_path="forecasts-benchmarks",
+        ),
+    ]
+)
+
+with st.sidebar:
+    st.markdown(
+        f"""
+        <div class="sidebar-cluster-card">
+            <div class="cluster-eyebrow">BELAGAVI CLUSTER</div>
+            <div class="cluster-meta">{len(warehouse_ids)} Hubs · {len(store_ids)} MFCs · {len(sku_ids)} SKUs</div>
+        </div>
+        """,
+        unsafe_allow_html=True,
+    )
+    st.markdown(
+        f'<div class="sidebar-scenario-chips">{active_scenario_chips}</div>',
+        unsafe_allow_html=True,
+    )
+
+navigation.run()

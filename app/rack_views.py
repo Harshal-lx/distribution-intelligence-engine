@@ -218,11 +218,11 @@ def _pill(status: str, days_to_expiry: float | None) -> tuple[str, str]:
     """Return the pill text and CSS modifier for a bin status."""
 
     if status == "locked":
-        return "🔒 AUDIT HOLD", "audit"
+        return "AUDIT HOLD", "audit"
     if status == "empty":
         return "EMPTY", "empty"
     if status == "near_expiry" and days_to_expiry is not None:
-        return f"⏳ {int(days_to_expiry)}d", "near"
+        return f"{int(days_to_expiry)}d", "near"
     return "OK", "ok"
 
 
