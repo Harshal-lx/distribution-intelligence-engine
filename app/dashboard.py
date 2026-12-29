@@ -54,6 +54,9 @@ from mfc_preview import (
     load_module_data,
     route_putaway,
 )
+
+# Per-module provenance is tracked by mfc_preview; Module 1 and Module 2 can be
+# live independently.
 from rack_views import isometric_figure, rack_elevation_html
 from src.optimization.baseline import load_config, resolve_path
 from src.optimization.risk_engine import (
@@ -1457,12 +1460,12 @@ with tab_slotting:
             format_func=lambda store_id: f"{zone_label(store_id)} · {store_id}",
             key="slotting_store",
         )
-        badge_class = "live" if mfc_data.is_live else "preview"
+        badge_class = "live" if mfc_data.module1_is_live else "preview"
         badge_col.markdown(
-            f'<span class="source-badge {badge_class}">{mfc_data.badge}</span>',
+            f'<span class="source-badge {badge_class}">{mfc_data.module1_badge}</span>',
             unsafe_allow_html=True,
         )
-        st.caption(mfc_data.detail)
+        st.caption(mfc_data.module1_detail or mfc_data.detail)
 
         store_slotting = _apply_live_slotting(
             mfc_data.slotting_plan[
@@ -1723,11 +1726,12 @@ with tab_phantom:
             format_func=lambda store_id: f"{zone_label(store_id)} · {store_id}",
             key="phantom_store",
         )
-        badge_class = "live" if mfc_data.is_live else "preview"
+        badge_class = "live" if mfc_data.module2_is_live else "preview"
         badge_col.markdown(
-            f'<span class="source-badge {badge_class}">{mfc_data.badge}</span>',
+            f'<span class="source-badge {badge_class}">{mfc_data.module2_badge}</span>',
             unsafe_allow_html=True,
         )
+        st.caption(mfc_data.module2_detail or mfc_data.detail)
 
         store_phantom = mfc_data.phantom_risk[
             mfc_data.phantom_risk["store_id"].astype(str) == phantom_store
@@ -1741,11 +1745,31 @@ with tab_phantom:
         occupied_count = len(store_phantom)
         flagged_count = len(flagged)
         revenue_at_risk = float(flagged["revenue_at_risk"].sum())
-        effort_reduction = (
-            100.0 * (1.0 - flagged_count / occupied_count)
-            if occupied_count
-            else 0.0
+        benchmark_effort = getattr(
+            mfc_data, "audit_effort_reduction_pct", None
         )
+        if benchmark_effort is None:
+            benchmark_effort = mfc_data.metadata.get(
+                "audit_effort_reduction_pct"
+            )
+        if benchmark_effort is not None:
+            effort_reduction = float(benchmark_effort)
+            effort_help = (
+                "Calibrated LightGBM hold-out audit-effort reduction from "
+                "phantom_benchmark.parquet."
+            )
+            effort_label = "Audit Effort Reduction (LightGBM %)"
+        else:
+            effort_reduction = (
+                100.0 * (1.0 - flagged_count / occupied_count)
+                if occupied_count
+                else 0.0
+            )
+            effort_help = (
+                "Share of occupied bins that do not need a manual count "
+                "because they fall below the AUDIT_HOLD threshold."
+            )
+            effort_label = "Audit Effort Reduction (Est. %)"
 
         kpi_a, kpi_b, kpi_c, kpi_d = st.columns(4)
         kpi_a.metric(
@@ -1768,10 +1792,9 @@ with tab_phantom:
             border=True,
         )
         kpi_d.metric(
-            "Audit Effort Reduction (Est. %)",
-            f"{effort_reduction:.0f}%",
-            help="Share of occupied bins that do not need a manual count "
-            "because they fall below the AUDIT_HOLD threshold.",
+            effort_label,
+            f"{effort_reduction:.1f}%",
+            help=effort_help,
             border=True,
         )
 

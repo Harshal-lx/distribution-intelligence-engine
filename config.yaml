@@ -77,3 +77,71 @@ optimization:
   shortage_penalty_alpha: 100.0
   expiry_penalty_beta: 60.0
   fefo_epsilon: 0.001
+
+# ---------------------------------------------------------------------------
+# Module 2 — Phantom Inventory & Misplacement Detection Engine
+# ---------------------------------------------------------------------------
+display:
+  currency_symbol: "₹"
+
+phantom_detection:
+  ## --- horizons (train 35 + calibration 10 + test 15 == simulation 60) ---
+  simulation_days: 60
+  operating_hours_per_day: 16
+  operating_start_hour: 8
+  train_days: 35
+  calibration_days: 10
+  test_days: 15
+
+  ## --- synthetic fault injection ---
+  base_fault_rate_per_day: 0.015
+  inf_report_probability: 0.65
+  audit_sweep_bins_per_day: 18
+  neighbor_swap_multiplier: 2.0
+
+  ## --- detection / audit policy ---
+  daily_audit_capacity_k: 15
+  audit_hold_threshold: 0.85
+  efficiency_target_recall: 0.80
+  random_seed: 42
+
+  ## --- simulator operating parameters ---
+  start_date: "2026-01-05"
+  n_stores: 2
+  bins_per_store: 96
+  forecast_history_days: 7
+  forecast_forward_days: 7
+  max_unit_capacity_min: 24
+  max_unit_capacity_max: 140
+  assigned_qty_min_ratio: 0.45
+  assigned_qty_max_ratio: 0.95
+  initial_stock_min_ratio: 0.55
+  initial_stock_max_ratio: 0.90
+  replenishment_target_ratio: 0.85
+  reorder_point_ratio: 0.35
+  daily_demand_min: 0.45
+  daily_demand_max: 6.0
+  slow_mover_probability: 0.18
+  slow_mover_demand_min: 0.20
+  slow_mover_demand_max: 0.90
+  demand_noise_sigma: 0.08
+  qty_two_or_more_probability: 0.18
+  unit_price_min: 39.0
+  unit_price_max: 1299.0
+  neighbor_high_risk_probability: 0.15
+  neighbor_high_risk_min: 0.75
+  neighbor_high_risk_max: 1.0
+
+lightgbm:
+  n_estimators: 200
+  max_depth: 4
+  learning_rate: 0.05
+  num_leaves: 15
+  n_jobs: 1
+  min_child_samples: 20
+
+isolation_forest:
+  n_estimators: 200
+  contamination: "auto"
+  max_samples: "auto"
+  n_jobs: 1

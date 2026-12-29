@@ -5,13 +5,19 @@ Radar & Audit Queue) are being built out in ``src/``. The dashboard must be able
 to demo both *today* and then switch to the real engine the moment it writes its
 parquet contracts, without a UI code change.
 
-The loader follows one simple rule:
+The loader loads each module independently:
 
-* if **all four** Module 1/2 contracts exist under ``paths.outputs_dir``, load
-  them verbatim and report ``source="live"``;
-* otherwise deterministically rebuild schema-matched Belagavi preview frames
-  from the active store/SKU universe, ``forecasts.parquet`` and the FEFO
-  ``lp_dispatch`` plan, and report ``source="preview"``.
+* Module 1 (slotting + put-away) goes live when both of its contracts exist
+  under ``paths.outputs_dir`` and pass schema validation;
+* Module 2 (phantom risk + cycle-count queue) goes live when both of its
+  contracts exist under ``paths.outputs_dir`` and pass schema validation;
+* whichever module is not live deterministically falls back to schema-matched
+  Belagavi preview frames built from the active store/SKU universe,
+  ``forecasts.parquet`` and the FEFO ``lp_dispatch`` plan.
+
+Provenance is tracked per module (``module1_source`` / ``module2_source``);
+the combined ``source`` is ``"live"`` when both are live, ``"preview"`` when
+both are preview, and ``"partial"`` when only one module is live.
 
 Preview generation is seeded with ``random_seed=42`` so every rerun (and every
 reviewer) sees exactly the same warehouse, bins and audit queue.
@@ -23,12 +29,14 @@ files and never mutates ``src/`` state.
 from __future__ import annotations
 
 import math
+import re
 from collections import Counter
 from dataclasses import dataclass, field
 from pathlib import Path
 from random import Random
 from typing import Any, Iterable, Mapping
 
+import numpy as np
 import pandas as pd
 
 try:  # Imported both by Streamlit and by ad-hoc scripts.
@@ -47,13 +55,11 @@ SLOTTING_FILE = "slotting_plan.parquet"
 PUTAWAY_FILE = "putaway_instructions.parquet"
 PHANTOM_FILE = "phantom_risk.parquet"
 CYCLE_COUNT_FILE = "cycle_count_queue.parquet"
+BENCHMARK_FILE = "phantom_benchmark.parquet"
 
-MODULE_FILES: tuple[str, ...] = (
-    SLOTTING_FILE,
-    PUTAWAY_FILE,
-    PHANTOM_FILE,
-    CYCLE_COUNT_FILE,
-)
+MODULE1_FILES: tuple[str, ...] = (SLOTTING_FILE, PUTAWAY_FILE)
+MODULE2_FILES: tuple[str, ...] = (PHANTOM_FILE, CYCLE_COUNT_FILE)
+MODULE_FILES: tuple[str, ...] = MODULE1_FILES + MODULE2_FILES
 
 RACKS: tuple[str, ...] = ("R1", "R2", "R3", "R4")
 BAYS: tuple[int, ...] = (1, 2)
@@ -120,14 +126,73 @@ class MFCModuleData:
     missing_files: tuple[str, ...] = ()
     detail: str = ""
     metadata: Mapping[str, Any] = field(default_factory=dict)
+    module1_source: str = "preview"
+    module2_source: str = "preview"
+    module1_detail: str = ""
+    module2_detail: str = ""
+    audit_effort_reduction_pct: float | None = None
 
     @property
     def is_live(self) -> bool:
         return self.source == "live"
 
     @property
+    def is_partial(self) -> bool:
+        return self.source == "partial"
+
+    @property
+    def module1_is_live(self) -> bool:
+        return self.module1_source == "live"
+
+    @property
+    def module2_is_live(self) -> bool:
+        return self.module2_source == "live"
+
+    @property
+    def slotting_source(self) -> str:
+        return self.module1_source
+
+    @property
+    def phantom_source(self) -> str:
+        return self.module2_source
+
+    @property
+    def slotting_is_live(self) -> bool:
+        return self.module1_is_live
+
+    @property
+    def phantom_is_live(self) -> bool:
+        return self.module2_is_live
+
+    @property
+    def module_sources(self) -> dict[str, str]:
+        return {"module1": self.module1_source, "module2": self.module2_source}
+
+    @property
     def badge(self) -> str:
-        return "Live Module 1 Output" if self.is_live else "Schema-Matched Preview"
+        if self.is_live:
+            return "Live Module 1 Output"
+        if self.module1_is_live:
+            return "Live Module 1 Output"
+        if self.module2_is_live:
+            return "Live Module 2 Output"
+        return "Schema-Matched Preview"
+
+    @property
+    def module1_badge(self) -> str:
+        return (
+            "Live Module 1 Output"
+            if self.module1_is_live
+            else "Schema-Matched Preview"
+        )
+
+    @property
+    def module2_badge(self) -> str:
+        return (
+            "Live Module 2 Output"
+            if self.module2_is_live
+            else "Schema-Matched Preview"
+        )
 
 
 # ---------------------------------------------------------------------------
@@ -382,6 +447,8 @@ def _slot_store(
 
     ordered_skus = sorted(profiles.values(), key=_placement_priority)
     for profile in ordered_skus:
+        if len(occupied) >= len(bins):
+            break
         sku_id = profile["sku_id"]
         preferred = _preferred_tiers(profile)
         center = sum(preferred) / len(preferred)
@@ -1019,13 +1086,148 @@ def _coerce_bool(series: pd.Series) -> pd.Series:
     return series.map(_to_bool).astype(bool)
 
 
+_STORE_ID_RE = re.compile(r"^(?:STORE|ST)[\s_-]*0*(\d+)$", re.IGNORECASE)
+_SKU_ID_RE = re.compile(r"^SKU[\s_-]*0*(\d+)$", re.IGNORECASE)
+_GRID_BIN_RE = re.compile(
+    r"^(?:(?P<prefix>.+?)-)?R(?P<rack>\d+)-T(?P<tier>\d+)-B(?P<bay>\d+)$",
+    re.IGNORECASE,
+)
+_BIN_PREFIX_RE = re.compile(
+    r"^(?P<prefix>.+?)-(?:R\d+-T\d+-B\d+|BIN-\d+)$", re.IGNORECASE
+)
+_NUMERIC_BIN_RE = re.compile(r"(?:^|-)BIN[\s_-]*0*(\d+)$", re.IGNORECASE)
+
+
+def _normalise_store_id(value: Any) -> str:
+    """Map ``ST-01`` / ``STORE_01`` / ``ST001`` onto the core ``ST001`` form."""
+
+    text = "" if value is None else str(value).strip()
+    match = _STORE_ID_RE.match(text)
+    if match:
+        return f"ST{int(match.group(1)):03d}"
+    return text
+
+
+def _normalise_sku_id(value: Any) -> str:
+    """Map ``SKU-00001`` / ``SKU_001`` / ``SKU001`` onto ``SKU001``."""
+
+    text = "" if value is None else str(value).strip()
+    match = _SKU_ID_RE.match(text)
+    if match:
+        return f"SKU{int(match.group(1)):03d}"
+    return text
+
+
+def _store_from_bin_id(value: Any) -> str:
+    text = "" if value is None else str(value).strip()
+    match = _BIN_PREFIX_RE.match(text)
+    if match and match.group("prefix"):
+        return _normalise_store_id(match.group("prefix"))
+    return ""
+
+
+def _grid_bin_ids(store_id: str) -> list[str]:
+    return [
+        _bin_id(store_id, rack_id, tier, bay)
+        for rack_id in RACKS
+        for tier in TIERS
+        for bay in BAYS
+    ]
+
+
+def _active_bin_catalog(
+    store_id: str, active_bin_ids: set[str] | None = None
+) -> list[str]:
+    if active_bin_ids:
+        prefix = f"{store_id}-"
+        candidates = sorted(
+            str(bin_id)
+            for bin_id in active_bin_ids
+            if str(bin_id).startswith(prefix)
+        )
+        if candidates:
+            return candidates
+    return _grid_bin_ids(store_id)
+
+
+def _canonical_bin_id(
+    raw_bin_id: Any,
+    store_id: Any,
+    active_bin_ids: set[str] | None = None,
+) -> str:
+    """Align a Module 2 bin onto the active ``ST001-R1-T1-B1`` slotting grid."""
+
+    raw = "" if raw_bin_id is None else str(raw_bin_id).strip()
+    if not raw:
+        return raw
+    store = _normalise_store_id(store_id)
+    if not store:
+        store = _store_from_bin_id(raw)
+
+    grid_match = _GRID_BIN_RE.match(raw)
+    if grid_match:
+        prefix = grid_match.group("prefix")
+        canonical_store = store or (
+            _normalise_store_id(prefix) if prefix else ""
+        )
+        rack = f"R{int(grid_match.group('rack'))}"
+        tier = int(grid_match.group("tier"))
+        bay = int(grid_match.group("bay"))
+        candidate = f"{canonical_store}-{rack}-T{tier}-B{bay}"
+        if active_bin_ids and candidate not in active_bin_ids:
+            suffix = f"-{rack}-T{tier}-B{bay}"
+            for active_bin in _active_bin_catalog(
+                canonical_store, active_bin_ids
+            ):
+                if active_bin.endswith(suffix):
+                    return active_bin
+        return candidate
+
+    numeric_match = _NUMERIC_BIN_RE.search(raw)
+    if numeric_match:
+        number = int(numeric_match.group(1))
+        catalog = _active_bin_catalog(store, active_bin_ids)
+        if catalog and number > 0:
+            return catalog[(number - 1) % len(catalog)]
+
+    if active_bin_ids and raw in active_bin_ids:
+        return raw
+    return raw
+
+
+def _normalise_identity(
+    frame: pd.DataFrame,
+    *,
+    active_bin_ids: set[str] | None = None,
+) -> pd.DataFrame:
+    """Normalise store, SKU and bin identifiers in place on a copy."""
+
+    out = frame.copy()
+    if "store_id" not in out.columns:
+        if "bin_id" in out.columns:
+            out["store_id"] = out["bin_id"].map(_store_from_bin_id)
+        else:
+            return out
+    out["store_id"] = (
+        out["store_id"].map(_normalise_store_id).fillna("").astype(str)
+    )
+    if "sku_id" in out.columns:
+        out["sku_id"] = (
+            out["sku_id"].map(_normalise_sku_id).fillna("").astype(str)
+        )
+    if "bin_id" in out.columns:
+        out["bin_id"] = [
+            _canonical_bin_id(raw_bin, store_id, active_bin_ids)
+            for raw_bin, store_id in zip(
+                out["bin_id"].tolist(), out["store_id"].tolist()
+            )
+        ]
+    return out
+
+
 def _normalise_slotting(frame: pd.DataFrame) -> pd.DataFrame:
     slotting = frame.copy()
     slotting.columns = [str(column) for column in slotting.columns]
-    if "store_id" not in slotting.columns:
-        slotting["store_id"] = (
-            slotting["bin_id"].astype(str).str.split("-").str[0]
-        )
     if "bay" not in slotting.columns:
         slotting["bay"] = (
             slotting["bin_id"]
@@ -1033,6 +1235,7 @@ def _normalise_slotting(frame: pd.DataFrame) -> pd.DataFrame:
             .str.extract(r"-B(\d+)$", expand=False)
             .fillna(1)
         )
+    slotting = _normalise_identity(slotting)
     missing = set(SLOTTING_COLUMNS).difference(slotting.columns)
     if missing:
         raise ValueError(f"slotting_plan.parquet missing columns: {sorted(missing)}")
@@ -1056,13 +1259,41 @@ def _normalise_slotting(frame: pd.DataFrame) -> pd.DataFrame:
     return slotting[SLOTTING_COLUMNS]
 
 
-def _normalise_phantom(frame: pd.DataFrame) -> pd.DataFrame:
-    phantom = frame.copy()
+def _latest_date_slice(frame: pd.DataFrame) -> pd.DataFrame:
+    """Collapse a dated daily contract to its latest operating-day snapshot."""
+
+    if frame.empty or "date" not in frame.columns:
+        return frame
+    dates = pd.to_datetime(frame["date"], errors="coerce")
+    if not dates.notna().any():
+        return frame
+    return frame.loc[dates == dates.max()].copy()
+
+
+def _derive_days_since_last_pick(frame: pd.DataFrame) -> pd.Series:
+    """Invert ``P0 = exp(-lambda * t)`` when the live contract omits ``t``."""
+
+    demand = pd.to_numeric(
+        frame["expected_daily_demand"], errors="coerce"
+    ).fillna(0.0)
+    zero_prob = pd.to_numeric(
+        frame["zero_sale_prob"], errors="coerce"
+    ).fillna(1.0)
+    zero_prob = zero_prob.clip(lower=1e-300, upper=1.0)
+    safe_demand = demand.where(demand > 0)
+    derived = (-np.log(zero_prob)) / safe_demand
+    return derived.replace([np.inf, -np.inf], np.nan).fillna(0.0).clip(lower=0.0)
+
+
+def _normalise_phantom(
+    frame: pd.DataFrame,
+    queue: pd.DataFrame | None = None,
+    *,
+    active_bin_ids: set[str] | None = None,
+) -> pd.DataFrame:
+    phantom = _latest_date_slice(frame.copy())
     phantom.columns = [str(column) for column in phantom.columns]
-    if "store_id" not in phantom.columns:
-        phantom["store_id"] = (
-            phantom["bin_id"].astype(str).str.split("-").str[0]
-        )
+    phantom = _normalise_identity(phantom, active_bin_ids=active_bin_ids)
     for column, default in (
         ("neighbor_confusion_score", 0.0),
         ("unit_price", 15.0),
@@ -1071,6 +1302,51 @@ def _normalise_phantom(frame: pd.DataFrame) -> pd.DataFrame:
             phantom[column] = default
     if "top_reason" not in phantom.columns:
         phantom["top_reason"] = ""
+    if "days_since_last_pick" not in phantom.columns:
+        phantom["days_since_last_pick"] = _derive_days_since_last_pick(
+            phantom
+        )
+
+    fallback_revenue = (
+        pd.to_numeric(phantom["phantom_risk_score"], errors="coerce").fillna(0.0)
+        * pd.to_numeric(
+            phantom["expected_daily_demand"], errors="coerce"
+        ).fillna(0.0)
+        * pd.to_numeric(phantom["unit_price"], errors="coerce").fillna(15.0)
+    )
+    if "revenue_at_risk" in phantom.columns:
+        revenue = pd.to_numeric(
+            phantom["revenue_at_risk"], errors="coerce"
+        )
+    else:
+        revenue = pd.Series(np.nan, index=phantom.index, dtype="float64")
+    key_cols = ["store_id", "bin_id", "sku_id"]
+    if (
+        queue is not None
+        and not queue.empty
+        and {"revenue_at_risk", *key_cols}.issubset(queue.columns)
+        and set(key_cols).issubset(phantom.columns)
+    ):
+        queue_lookup = _normalise_identity(
+            _latest_date_slice(queue.copy()),
+            active_bin_ids=active_bin_ids,
+        )
+        queue_revenue = queue_lookup[[*key_cols, "revenue_at_risk"]].copy()
+        queue_revenue = (
+            queue_revenue.drop_duplicates(key_cols)
+            .set_index(key_cols)["revenue_at_risk"]
+        )
+        phantom_keys = pd.MultiIndex.from_arrays(
+            [phantom[column].astype(str) for column in key_cols],
+            names=key_cols,
+        )
+        mapped = pd.Series(
+            queue_revenue.reindex(phantom_keys).to_numpy(),
+            index=phantom.index,
+        )
+        revenue = revenue.where(revenue.notna(), mapped)
+    phantom["revenue_at_risk"] = revenue.fillna(fallback_revenue)
+
     missing = set(PHANTOM_COLUMNS).difference(phantom.columns)
     if missing:
         raise ValueError(f"phantom_risk.parquet missing columns: {sorted(missing)}")
@@ -1092,6 +1368,18 @@ def _normalise_phantom(frame: pd.DataFrame) -> pd.DataFrame:
     ):
         phantom[column] = pd.to_numeric(phantom[column], errors="coerce").fillna(0.0)
     phantom["flag_audit_hold"] = _coerce_bool(phantom["flag_audit_hold"])
+    # Multiple source bins can collapse onto one core-grid slot when the live
+    # contract uses a denser bin universe. Keep the strongest signal per slot
+    # so one AUDIT_HOLD lock maps cleanly to one physical bin.
+    phantom = (
+        phantom.sort_values(
+            ["flag_audit_hold", "phantom_risk_score", "revenue_at_risk"],
+            ascending=[False, False, False],
+            kind="mergesort",
+        )
+        .drop_duplicates(["store_id", "bin_id"], keep="first")
+        .sort_index()
+    )
     return phantom[PHANTOM_COLUMNS]
 
 
@@ -1104,9 +1392,47 @@ def _normalise_putaway(frame: pd.DataFrame) -> pd.DataFrame:
     return putaway
 
 
-def _normalise_queue(frame: pd.DataFrame) -> pd.DataFrame:
-    queue = frame.copy()
+def _normalise_queue(
+    frame: pd.DataFrame,
+    risk: pd.DataFrame | None = None,
+    *,
+    active_bin_ids: set[str] | None = None,
+) -> pd.DataFrame:
+    queue = _latest_date_slice(frame.copy())
     queue.columns = [str(column) for column in queue.columns]
+    queue = _normalise_identity(queue, active_bin_ids=active_bin_ids)
+    key_cols = ["store_id", "bin_id", "sku_id"]
+    detail_defaults: dict[str, Any] = {
+        "book_stock": 0,
+        "expected_daily_demand": 0.0,
+        "days_since_last_pick": 0.0,
+        "zero_sale_prob": 0.0,
+        "inf_count_24h": 0,
+    }
+    missing_details = [
+        column for column in detail_defaults if column not in queue.columns
+    ]
+    if (
+        missing_details
+        and risk is not None
+        and not risk.empty
+        and set(key_cols).issubset(queue.columns)
+        and set(key_cols).issubset(risk.columns)
+    ):
+        risk_frame = risk.copy()
+        for column in key_cols:
+            risk_frame[column] = risk_frame[column].astype(str)
+        risk_map = risk_frame.drop_duplicates(key_cols).set_index(key_cols)
+        queue_keys = pd.MultiIndex.from_arrays(
+            [queue[column].astype(str) for column in key_cols],
+            names=key_cols,
+        )
+        for column in missing_details:
+            if column in risk_map.columns:
+                queue[column] = risk_map[column].reindex(queue_keys).to_numpy()
+    for column, default in detail_defaults.items():
+        if column not in queue.columns:
+            queue[column] = default
     optional_defaults: dict[str, Any] = {
         "neighbor_confusion_score": 0.0,
         "top_reason": "",
@@ -1150,7 +1476,49 @@ def _normalise_queue(frame: pd.DataFrame) -> pd.DataFrame:
     ):
         queue[column] = pd.to_numeric(queue[column], errors="coerce").fillna(0.0)
     queue["flag_audit_hold"] = _coerce_bool(queue["flag_audit_hold"])
+    queue = (
+        queue.sort_values(
+            ["flag_audit_hold", "revenue_at_risk", "phantom_risk_score"],
+            ascending=[False, False, False],
+            kind="mergesort",
+        )
+        .drop_duplicates(["store_id", "bin_id"], keep="first")
+        .sort_index()
+    )
     return queue[CYCLE_COUNT_COLUMNS]
+
+
+def _load_benchmark_effort(
+    outputs_dir: Path,
+) -> tuple[float | None, str | None]:
+    """Read the calibrated LightGBM audit-effort KPI from the benchmark file."""
+
+    path = outputs_dir / BENCHMARK_FILE
+    if not path.exists():
+        return None, None
+    try:
+        frame = pd.read_parquet(path)
+        if frame.empty or "audit_effort_reduction_pct" not in frame.columns:
+            return None, None
+        model_name: str | None = None
+        if "model_name" in frame.columns:
+            model_column = frame["model_name"].astype(str)
+            mask = model_column.str.contains(
+                "lightgbm", case=False, na=False
+            )
+            selected = frame.loc[mask].iloc[0] if mask.any() else frame.iloc[0]
+            model_name = str(selected["model_name"])
+        else:
+            selected = frame.iloc[0]
+        value = pd.to_numeric(
+            pd.Series([selected["audit_effort_reduction_pct"]]),
+            errors="coerce",
+        ).iloc[0]
+        if pd.isna(value):
+            return None, model_name
+        return float(value), model_name
+    except Exception:  # pragma: no cover - defensive optional benchmark path
+        return None, None
 
 
 def load_module_data(
@@ -1163,63 +1531,141 @@ def load_module_data(
     sales_history: pd.DataFrame | None = None,
     seed: int = PREVIEW_SEED,
 ) -> MFCModuleData:
-    """Load live Module 1/2 contracts, or build the deterministic preview.
+    """Load live Module 1/2 contracts independently, or preview each module.
 
-    ``config`` is the parsed ``config.yaml`` mapping; the only key consumed is
-    ``paths.outputs_dir`` (resolved relative to the project root).
+    ``config`` is the parsed ``config.yaml`` mapping; the only keys consumed
+    are ``paths.outputs_dir`` (or the Module 2 alias ``paths.output_dir``),
+    resolved relative to the project root.
     """
 
-    outputs_dir = Path(str(config["paths"]["outputs_dir"]))
+    path_config = config.get("paths", {}) or {}
+    if "outputs_dir" in path_config:
+        outputs_dir = Path(str(path_config["outputs_dir"]))
+    elif "output_dir" in path_config:
+        outputs_dir = Path(str(path_config["output_dir"]))
+    else:
+        raise KeyError("config.paths.outputs_dir is required")
     if not outputs_dir.is_absolute():
         outputs_dir = Path(__file__).resolve().parents[1] / outputs_dir
 
     found = {
         name: (outputs_dir / name).exists() for name in MODULE_FILES
     }
-    missing = tuple(name for name, exists in found.items() if not exists)
+    missing: list[str] = [name for name in MODULE_FILES if not found[name]]
+    errors: dict[str, str] = {}
+    benchmark_effort, benchmark_model = _load_benchmark_effort(outputs_dir)
 
-    if not missing:
+    module1_loaded = False
+    module2_loaded = False
+    slotting = putaway = phantom = queue = None
+
+    if all(found[name] for name in MODULE1_FILES):
         try:
             slotting = _normalise_slotting(
                 pd.read_parquet(outputs_dir / SLOTTING_FILE)
-            )
+            ).reset_index(drop=True)
             putaway = _normalise_putaway(
                 pd.read_parquet(outputs_dir / PUTAWAY_FILE)
-            )
-            phantom = _normalise_phantom(
-                pd.read_parquet(outputs_dir / PHANTOM_FILE)
-            )
-            queue = _normalise_queue(
-                pd.read_parquet(outputs_dir / CYCLE_COUNT_FILE)
-            )
-            return MFCModuleData(
-                source="live",
-                outputs_dir=outputs_dir,
-                slotting_plan=slotting.reset_index(drop=True),
-                putaway_instructions=putaway.reset_index(drop=True),
-                phantom_risk=phantom.reset_index(drop=True),
-                cycle_count_queue=queue.reset_index(drop=True),
-                missing_files=(),
-                detail=f"Loaded live Module 1/2 contracts from {outputs_dir}.",
-                metadata={
-                    "files": list(MODULE_FILES),
-                    "bins": len(slotting),
-                    "phantom_rows": len(phantom),
-                },
-            )
+            ).reset_index(drop=True)
+            module1_loaded = True
         except Exception as exc:  # pragma: no cover - defensive live path
-            missing = MODULE_FILES
-            fallback_reason = (
-                f"Live contracts were present but failed schema validation: {exc}"
-            )
+            errors["module1"] = str(exc)
+            for name in MODULE1_FILES:
+                if name not in missing:
+                    missing.append(name)
+
+    active_bin_ids = (
+        {str(bin_id) for bin_id in slotting["bin_id"].astype(str).unique()}
+        if module1_loaded and slotting is not None
+        else None
+    )
+
+    if all(found[name] for name in MODULE2_FILES):
+        try:
+            raw_risk = pd.read_parquet(outputs_dir / PHANTOM_FILE)
+            raw_queue = pd.read_parquet(outputs_dir / CYCLE_COUNT_FILE)
+            phantom = _normalise_phantom(
+                raw_risk, raw_queue, active_bin_ids=active_bin_ids
+            ).reset_index(drop=True)
+            queue = _normalise_queue(
+                raw_queue, phantom, active_bin_ids=active_bin_ids
+            ).reset_index(drop=True)
+            module2_loaded = True
+        except Exception as exc:  # pragma: no cover - defensive live path
+            errors["module2"] = str(exc)
+            for name in MODULE2_FILES:
+                if name not in missing:
+                    missing.append(name)
+
+    if module1_loaded and module2_loaded:
+        detail = f"Loaded live Module 1/2 contracts from {outputs_dir}."
+        metadata = {
+            "files": list(MODULE_FILES),
+            "bins": len(slotting),
+            "phantom_rows": len(phantom),
+            "module1_source": "live",
+            "module2_source": "live",
+        }
+        if benchmark_effort is not None:
+            metadata["audit_effort_reduction_pct"] = benchmark_effort
+        if benchmark_model is not None:
+            metadata["benchmark_model"] = benchmark_model
+        return MFCModuleData(
+            source="live",
+            outputs_dir=outputs_dir,
+            slotting_plan=slotting,
+            putaway_instructions=putaway,
+            phantom_risk=phantom,
+            cycle_count_queue=queue,
+            missing_files=(),
+            detail=detail,
+            metadata=metadata,
+            module1_source="live",
+            module2_source="live",
+            module1_detail=f"Loaded live Module 1 contracts from {outputs_dir}.",
+            module2_detail=f"Loaded live Module 2 contracts from {outputs_dir}.",
+            audit_effort_reduction_pct=benchmark_effort,
+        )
+
+    if module1_loaded:
+        module1_detail = f"Loaded live Module 1 contracts from {outputs_dir}."
+    elif "module1" in errors:
+        module1_detail = (
+            "Module 1 contracts were present but failed schema validation: "
+            f"{errors['module1']}"
+        )
     else:
-        fallback_reason = (
-            "Real Module 1/2 parquet contracts were not found; showing the "
+        module1_detail = (
+            "Module 1 parquet contracts were not found; showing the "
+            f"deterministic Belagavi preview (seed={seed})."
+        )
+
+    if module2_loaded:
+        module2_detail = f"Loaded live Module 2 contracts from {outputs_dir}."
+    elif "module2" in errors:
+        module2_detail = (
+            "Module 2 contracts were present but failed schema validation: "
+            f"{errors['module2']}"
+        )
+    else:
+        module2_detail = (
+            "Module 2 parquet contracts were not found; showing the "
             f"deterministic Belagavi preview (seed={seed})."
         )
 
     stores = sorted({str(item) for item in store_ids}) if store_ids is not None else []
     skus = sorted({str(item) for item in sku_ids}) if sku_ids is not None else []
+    if not stores and module1_loaded:
+        stores = sorted(slotting["store_id"].astype(str).unique())
+    if not skus and module1_loaded:
+        occupied = slotting["sku_id"].astype(str)
+        skus = sorted({sku for sku in occupied if sku})
+    if not stores and module2_loaded:
+        stores = sorted(phantom["store_id"].astype(str).unique())
+    if not skus and module2_loaded:
+        skus = sorted(
+            {sku for sku in phantom["sku_id"].astype(str) if sku}
+        )
     if (not stores or not skus) and forecasts is not None and not forecasts.empty:
         stores = stores or sorted(forecasts["store_id"].astype(str).unique())
         skus = skus or sorted(forecasts["sku_id"].astype(str).unique())
@@ -1237,25 +1683,59 @@ def load_module_data(
         seed=seed,
         outputs_dir=outputs_dir,
     )
+
+    slotting_out = slotting if module1_loaded else preview.slotting_plan
+    putaway_out = putaway if module1_loaded else preview.putaway_instructions
+    phantom_out = phantom if module2_loaded else preview.phantom_risk
+    queue_out = queue if module2_loaded else preview.cycle_count_queue
+
+    module1_source = "live" if module1_loaded else "preview"
+    module2_source = "live" if module2_loaded else "preview"
+    if module1_source == module2_source:
+        source = module1_source
+    else:
+        source = "partial"
+
+    metadata = dict(preview.metadata)
+    metadata.update(
+        {
+            "module1_source": module1_source,
+            "module2_source": module2_source,
+            "bins": len(slotting_out),
+            "phantom_rows": len(phantom_out),
+        }
+    )
+    if benchmark_effort is not None:
+        metadata["audit_effort_reduction_pct"] = benchmark_effort
+    if benchmark_model is not None:
+        metadata["benchmark_model"] = benchmark_model
     return MFCModuleData(
-        source="preview",
+        source=source,
         outputs_dir=outputs_dir,
-        slotting_plan=preview.slotting_plan,
-        putaway_instructions=preview.putaway_instructions,
-        phantom_risk=preview.phantom_risk,
-        cycle_count_queue=preview.cycle_count_queue,
-        missing_files=missing,
-        detail=fallback_reason,
-        metadata=preview.metadata,
+        slotting_plan=slotting_out,
+        putaway_instructions=putaway_out,
+        phantom_risk=phantom_out,
+        cycle_count_queue=queue_out,
+        missing_files=tuple(missing),
+        detail=f"Module 1: {module1_detail} Module 2: {module2_detail}",
+        metadata=metadata,
+        module1_source=module1_source,
+        module2_source=module2_source,
+        module1_detail=module1_detail,
+        module2_detail=module2_detail,
+        audit_effort_reduction_pct=benchmark_effort,
     )
 
 
 __all__ = [
     "AUDIT_RISK_THRESHOLD",
     "BAYS",
+    "BENCHMARK_FILE",
     "CYCLE_COUNT_COLUMNS",
     "CYCLE_COUNT_FILE",
     "MFCModuleData",
+    "MODULE1_FILES",
+    "MODULE2_FILES",
     "MODULE_FILES",
     "PHANTOM_COLUMNS",
     "PHANTOM_FILE",
