@@ -31,6 +31,7 @@ import pandas as pd
 import plotly.express as px
 import plotly.graph_objects as go
 import streamlit as st
+import streamlit.components.v1 as components
 
 APP_DIR = Path(__file__).resolve().parent
 PROJECT_ROOT = APP_DIR.parent
@@ -57,6 +58,7 @@ from mfc_preview import (
 
 # Per-module provenance is tracked by mfc_preview; Module 1 and Module 2 can be
 # live independently.
+from isometric_twin import render_isometric_twin
 from rack_views import isometric_figure, rack_elevation_html
 from src.optimization.baseline import load_config, resolve_path
 from src.optimization.risk_engine import (
@@ -414,7 +416,11 @@ def zone_label(store_id: str) -> str:
 
 
 def product_label(sku_id: str) -> str:
-    return product_name(PRODUCT_LOOKUP, sku_id)
+    label = product_name(PRODUCT_LOOKUP, sku_id)
+    sku_text = str(sku_id)
+    if label == f"SKU {sku_text}":
+        return f"Unmapped · {sku_text}"
+    return label
 
 
 optimization_config = config["optimization"]
@@ -541,17 +547,15 @@ active_scenario_chips = (
 
 with header_left:
     st.markdown(
-        f"""
-        <div class="tower-banner">
-            <div class="banner-left">
-                <span class="pulse-dot"></span>
-                <span class="banner-text">LIVE · BELAGAVI CLUSTER</span>
-            </div>
-            <div class="banner-right">
-                {active_scenario_chips}
-            </div>
-        </div>
-        """,
+        '<div class="tower-banner">'
+        '<div class="banner-left">'
+        '<span class="pulse-dot"></span>'
+        '<span class="banner-text">LIVE · BELAGAVI CLUSTER</span>'
+        "</div>"
+        '<div class="banner-right">'
+        f"{active_scenario_chips}"
+        "</div>"
+        "</div>",
         unsafe_allow_html=True,
     )
 
@@ -1138,30 +1142,32 @@ def _putaway_card(result: dict) -> str:
         if unplaced > 0
         else ""
     )
-    return f"""
-    <div class="putaway-card">
-        <div class="putaway-head">
-            <span class="putaway-title">Put-Away Routed</span>
-            <span class="putaway-flag {flag_class}">Overflow {flag_text}</span>
-        </div>
-        <div class="putaway-sub">{product} · {result['sku_id']} ·
-            {int(result['incoming_qty']):,} units inbound</div>
-        <div class="putaway-grid">
-            <div class="putaway-stat"><span>Primary bin assigned</span>
-                <strong>{primary}</strong></div>
-            <div class="putaway-stat"><span>Primary quantity</span>
-                <strong>{int(result['primary_qty']):,} units</strong></div>
-            <div class="putaway-stat"><span>Empty overflow bin</span>
-                <strong>{overflow}</strong></div>
-            <div class="putaway-stat"><span>Overflow quantity</span>
-                <strong>{overflow_line}</strong></div>
-            <div class="putaway-stat"><span>Single-SKU purity</span>
-                <strong>{'Preserved' if result['single_sku_purity'] else 'Mixed'}</strong></div>
-            {unplaced_row}
-        </div>
-        <div class="putaway-note">{result['message']}</div>
-    </div>
-    """
+    return "".join(
+        [
+            '<div class="putaway-card">',
+            '<div class="putaway-head">',
+            '<span class="putaway-title">Put-Away Routed</span>',
+            f'<span class="putaway-flag {flag_class}">Overflow {flag_text}</span>',
+            "</div>",
+            f'<div class="putaway-sub">{product} · {result["sku_id"]} · '
+            f'{int(result["incoming_qty"]):,} units inbound</div>',
+            '<div class="putaway-grid">',
+            '<div class="putaway-stat"><span>Primary bin assigned</span>'
+            f"<strong>{primary}</strong></div>",
+            '<div class="putaway-stat"><span>Primary quantity</span>'
+            f"<strong>{int(result['primary_qty']):,} units</strong></div>",
+            '<div class="putaway-stat"><span>Empty overflow bin</span>'
+            f"<strong>{overflow}</strong></div>",
+            '<div class="putaway-stat"><span>Overflow quantity</span>'
+            f"<strong>{overflow_line}</strong></div>",
+            '<div class="putaway-stat"><span>Single-SKU purity</span>'
+            f"<strong>{'Preserved' if result['single_sku_purity'] else 'Mixed'}</strong></div>",
+            unplaced_row,
+            "</div>",
+            f'<div class="putaway-note">{result["message"]}</div>',
+            "</div>",
+        ]
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -1454,8 +1460,9 @@ def page_dark_store_twin() -> None:
         "bins. Heavy FMCG stays on the JUMBO_FLOOR and GROUND_PICK tiers, "
         "lightweight Lay's goes to UPPER_REACH, and look-alike pairs (Parle-G, "
         "Maggi, Tata Salt) are never adjacent. Tier 6 is reserved for "
-        "TOP_OVERFLOW. Switch between the 4-rack front elevation and the "
-        "interactive 3D isometric scene, then hover or lock any bin."
+        "TOP_OVERFLOW. Switch between the 2.5D isometric floorplan twin, the "
+        "4-rack front elevation and the interactive 3D isometric scene, then "
+        "inspect or lock any bin."
     )
 
     if mfc_data is None:
@@ -1481,7 +1488,17 @@ def page_dark_store_twin() -> None:
             ],
             slotting_store,
         )
+        store_phantom = mfc_data.phantom_risk[
+            mfc_data.phantom_risk["store_id"].astype(str) == str(slotting_store)
+        ]
+        store_cycle_queue = mfc_data.cycle_count_queue[
+            mfc_data.cycle_count_queue["store_id"].astype(str)
+            == str(slotting_store)
+        ]
         locked_bins = _active_audit_locks()
+        putaway_result = st.session_state.get(
+            f"putaway_result_{slotting_store}"
+        )
         occupied_bins = store_slotting[
             store_slotting["sku_id"].astype(str).str.len() > 0
         ]
@@ -1514,12 +1531,33 @@ def page_dark_store_twin() -> None:
 
         rack_view = st.segmented_control(
             "Rack Visualization",
-            ["Rack Elevation View", "3D Isometric View"],
-            default="Rack Elevation View",
+            ["2.5D Floorplan Twin", "Rack Elevation View", "3D Isometric View"],
+            default="2.5D Floorplan Twin",
             key="rack_view_mode",
-        ) or "Rack Elevation View"
+        ) or "2.5D Floorplan Twin"
 
-        if rack_view == "3D Isometric View":
+        if rack_view == "2.5D Floorplan Twin":
+            components.html(
+                render_isometric_twin(
+                    slotting_store,
+                    zone_label(slotting_store),
+                    store_slotting,
+                    locked_bins=locked_bins,
+                    phantom_risk=store_phantom,
+                    cycle_count_queue=store_cycle_queue,
+                    product_namer=product_label,
+                    last_putaway=putaway_result,
+                ),
+                height=690,
+                scrolling=False,
+            )
+            st.caption(
+                "2.5D isometric floorplan · inbound dock, 4 steel racks × 6 "
+                "tiers × 2 bays (48 clickable bins) and packing desk. Use the "
+                "layer pills to inspect fill, expiry risk, AUDIT_HOLD, picker "
+                "paths and the animated put-away route."
+            )
+        elif rack_view == "3D Isometric View":
             st.plotly_chart(
                 isometric_figure(
                     slotting_store, store_slotting, locked_bins, product_label
@@ -1634,9 +1672,6 @@ def page_dark_store_twin() -> None:
             )
             st.rerun()
 
-        putaway_result = st.session_state.get(
-            f"putaway_result_{slotting_store}"
-        )
         if putaway_result:
             st.markdown(
                 _putaway_card(putaway_result), unsafe_allow_html=True
@@ -1752,13 +1787,29 @@ def page_phantom_radar() -> None:
         store_phantom = mfc_data.phantom_risk[
             mfc_data.phantom_risk["store_id"].astype(str) == phantom_store
         ].copy()
+        phantom_slotting = _apply_live_slotting(
+            mfc_data.slotting_plan[
+                mfc_data.slotting_plan["store_id"].astype(str)
+                == str(phantom_store)
+            ],
+            phantom_store,
+        )
+        if not phantom_slotting.empty and "sku_id" in phantom_slotting.columns:
+            occupied_count = int(
+                (
+                    phantom_slotting["sku_id"].astype(str).str.len() > 0
+                ).sum()
+            )
+            total_bins = int(len(phantom_slotting))
+        else:
+            occupied_count = int(len(store_phantom))
+            total_bins = 48
         locked_now = _active_audit_locks()
         store_bin_ids = sorted(store_phantom["bin_id"].astype(str).tolist())
         store_locks = locked_now & set(store_bin_ids)
         flagged = store_phantom[
             store_phantom["phantom_risk_score"] >= AUDIT_RISK_THRESHOLD
         ]
-        occupied_count = len(store_phantom)
         flagged_count = len(flagged)
         revenue_at_risk = float(flagged["revenue_at_risk"].sum())
         benchmark_effort = getattr(
@@ -1774,7 +1825,7 @@ def page_phantom_radar() -> None:
                 "Calibrated LightGBM hold-out audit-effort reduction from "
                 "phantom_benchmark.parquet."
             )
-            effort_label = "Audit Effort Reduction (LightGBM %)"
+            effort_label = "Audit Effort Reduction"
         else:
             effort_reduction = (
                 100.0 * (1.0 - flagged_count / occupied_count)
@@ -1785,7 +1836,7 @@ def page_phantom_radar() -> None:
                 "Share of occupied bins that do not need a manual count "
                 "because they fall below the AUDIT_HOLD threshold."
             )
-            effort_label = "Audit Effort Reduction (Est. %)"
+            effort_label = "Audit Effort Reduction"
 
         kpi_a, kpi_b, kpi_c, kpi_d = st.columns(4)
         kpi_a.metric(
@@ -1906,8 +1957,9 @@ def page_phantom_radar() -> None:
             placeholder="No bins locked for this MFC",
         )
         st.caption(
-            f"{len(current_locks)} of {occupied_count} occupied bins are "
-            f"currently locked in **{zone_label(phantom_store)}**."
+            f"{len(current_locks)} of {occupied_count} occupied bins "
+            f"({total_bins} total) are currently locked in "
+            f"**{zone_label(phantom_store)}**."
         )
 
 
@@ -2285,14 +2337,16 @@ def _module_card(
     """Glassmorphism card for one module in the closed-loop architecture."""
 
     tag_html = "".join(f"<span>{tag}</span>" for tag in tags)
-    return f"""
-    <div class="module-card">
-        <div class="module-eyebrow">{eyebrow}</div>
-        <div class="module-title">{title}</div>
-        <div class="module-copy">{copy_html}</div>
-        <div class="module-tags">{tag_html}</div>
-    </div>
-    """
+    return "".join(
+        [
+            '<div class="module-card">',
+            f'<div class="module-eyebrow">{eyebrow}</div>',
+            f'<div class="module-title">{title}</div>',
+            f'<div class="module-copy">{copy_html}</div>',
+            f'<div class="module-tags">{tag_html}</div>',
+            "</div>",
+        ]
+    )
 
 
 def page_system_overview() -> None:
@@ -2324,7 +2378,7 @@ def page_system_overview() -> None:
 
     kpi_cols = st.columns(4)
     kpi_cols[0].metric(
-        "Total Objective Cost Saved vs Naive",
+        "Cost Saved vs. Naive",
         f"₹{objective_saved:,.0f}",
         help=(
             f"Naive Baseline ₹{float(baseline_kpis['total_objective_cost']):,.0f} "
@@ -2405,42 +2459,45 @@ def page_system_overview() -> None:
         unsafe_allow_html=True,
     )
     st.markdown(
-        """
-        <div class="explore-strip">
-            <div class="explore-step">
-                <span class="explore-index">01</span>
-                <div>
-                    <div class="explore-title">Belagavi Network</div>
-                    <div class="explore-copy">Dark map with hub filter,
-                    executive KPIs, cost/waste charts and FEFO dispatch plan.</div>
-                </div>
-            </div>
-            <div class="explore-step">
-                <span class="explore-index">02</span>
-                <div>
-                    <div class="explore-title">2.5D Dark Store Twin</div>
-                    <div class="explore-copy">Rack elevation / 3D isometric
-                    slotting view and live put-away simulator.</div>
-                </div>
-            </div>
-            <div class="explore-step">
-                <span class="explore-index">03</span>
-                <div>
-                    <div class="explore-title">Phantom Radar</div>
-                    <div class="explore-copy">Phantom risk scatter, revenue-at-risk
-                    cycle-count queue and shared AUDIT_HOLD locks.</div>
-                </div>
-            </div>
-            <div class="explore-step">
-                <span class="explore-index">04</span>
-                <div>
-                    <div class="explore-title">Forecasts &amp; Benchmarks</div>
-                    <div class="explore-copy">Risk alerts, 30-day sales vs.
-                    7-day XGBoost forecast and 6-KPI scenario comparison.</div>
-                </div>
-            </div>
-        </div>
-        """,
+        "".join(
+            [
+                '<div class="explore-strip">',
+                '<div class="explore-step">',
+                '<span class="explore-index">01</span>',
+                "<div>",
+                '<div class="explore-title">Belagavi Network</div>',
+                '<div class="explore-copy">Dark map with hub filter, '
+                "executive KPIs, cost/waste charts and FEFO dispatch plan.</div>",
+                "</div>",
+                "</div>",
+                '<div class="explore-step">',
+                '<span class="explore-index">02</span>',
+                "<div>",
+                '<div class="explore-title">2.5D Dark Store Twin</div>',
+                '<div class="explore-copy">2.5D isometric floorplan, rack '
+                "elevation and 3D views plus live put-away simulator.</div>",
+                "</div>",
+                "</div>",
+                '<div class="explore-step">',
+                '<span class="explore-index">03</span>',
+                "<div>",
+                '<div class="explore-title">Phantom Radar</div>',
+                '<div class="explore-copy">Phantom risk scatter, '
+                "revenue-at-risk cycle-count queue and shared AUDIT_HOLD "
+                "locks.</div>",
+                "</div>",
+                "</div>",
+                '<div class="explore-step">',
+                '<span class="explore-index">04</span>',
+                "<div>",
+                '<div class="explore-title">Forecasts &amp; Benchmarks</div>',
+                '<div class="explore-copy">Risk alerts, 30-day sales vs. '
+                "7-day XGBoost forecast and 6-KPI scenario comparison.</div>",
+                "</div>",
+                "</div>",
+                "</div>",
+            ]
+        ),
         unsafe_allow_html=True,
     )
     st.caption(
@@ -2488,12 +2545,11 @@ navigation = st.navigation(
 
 with st.sidebar:
     st.markdown(
-        f"""
-        <div class="sidebar-cluster-card">
-            <div class="cluster-eyebrow">BELAGAVI CLUSTER</div>
-            <div class="cluster-meta">{len(warehouse_ids)} Hubs · {len(store_ids)} MFCs · {len(sku_ids)} SKUs</div>
-        </div>
-        """,
+        '<div class="sidebar-cluster-card">'
+        '<div class="cluster-eyebrow">BELAGAVI CLUSTER</div>'
+        f'<div class="cluster-meta">{len(warehouse_ids)} Hubs · '
+        f"{len(store_ids)} MFCs · {len(sku_ids)} SKUs</div>"
+        "</div>",
         unsafe_allow_html=True,
     )
     st.markdown(

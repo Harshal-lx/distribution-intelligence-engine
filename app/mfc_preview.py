@@ -1225,6 +1225,75 @@ def _normalise_identity(
     return out
 
 
+def _numeric_bin_keys(
+    frame: pd.DataFrame | None,
+    active_bin_ids: set[str] | None = None,
+) -> set[tuple[str, str]]:
+    """Normalized ``(store_id, bin_id)`` keys originating from ``BIN-###``."""
+
+    if frame is None or frame.empty or "bin_id" not in frame.columns:
+        return set()
+    latest = _latest_date_slice(frame.copy())
+    raw_bins = latest["bin_id"].astype(str).str.strip()
+    numeric_mask = raw_bins.map(
+        lambda value: bool(_NUMERIC_BIN_RE.search(value))
+    )
+    if not numeric_mask.any():
+        return set()
+    latest = latest.loc[numeric_mask, :].copy()
+    latest["bin_id"] = raw_bins.loc[numeric_mask].to_numpy()
+    identity = _normalise_identity(latest, active_bin_ids=active_bin_ids)
+    return set(
+        zip(
+            identity["store_id"].astype(str),
+            identity["bin_id"].astype(str),
+        )
+    )
+
+
+def _align_slotting_sku(
+    frame: pd.DataFrame | None,
+    slotting: pd.DataFrame | None,
+    numeric_keys: set[tuple[str, str]],
+) -> pd.DataFrame | None:
+    """Align numeric-BIN Module 2 rows with the physical bin's slotted SKU.
+
+    Only rows whose raw bin ID was ``BIN-###`` are relabelled; physical-grid
+    IDs, empty bins, and all non-identifying Module 2 fields (scores, dates,
+    revenue, stock) pass through unchanged.
+    """
+
+    required = {"store_id", "bin_id", "sku_id"}
+    if (
+        frame is None
+        or frame.empty
+        or not numeric_keys
+        or slotting is None
+        or slotting.empty
+        or not required.issubset(frame.columns)
+        or not required.issubset(slotting.columns)
+    ):
+        return frame
+    lookup: dict[tuple[str, str], str] = {}
+    for row in slotting[list(required)].itertuples(index=False):
+        sku = "" if pd.isna(row.sku_id) else str(row.sku_id).strip()
+        if sku:
+            lookup[(str(row.store_id), str(row.bin_id))] = sku
+    if not lookup:
+        return frame
+    out = frame.copy()
+    keys = zip(out["store_id"].astype(str), out["bin_id"].astype(str))
+    mapped = pd.Series(
+        [lookup.get(key) if key in numeric_keys else None for key in keys],
+        index=out.index,
+        dtype="object",
+    )
+    mask = mapped.notna()
+    if mask.any():
+        out.loc[mask, "sku_id"] = mapped.loc[mask].astype(str)
+    return out
+
+
 def _normalise_slotting(frame: pd.DataFrame) -> pd.DataFrame:
     slotting = frame.copy()
     slotting.columns = [str(column) for column in slotting.columns]
@@ -1579,11 +1648,19 @@ def load_module_data(
         if module1_loaded and slotting is not None
         else None
     )
+    phantom_numeric_keys: set[tuple[str, str]] = set()
+    queue_numeric_keys: set[tuple[str, str]] = set()
 
     if all(found[name] for name in MODULE2_FILES):
         try:
             raw_risk = pd.read_parquet(outputs_dir / PHANTOM_FILE)
             raw_queue = pd.read_parquet(outputs_dir / CYCLE_COUNT_FILE)
+            phantom_numeric_keys = _numeric_bin_keys(
+                raw_risk, active_bin_ids
+            )
+            queue_numeric_keys = _numeric_bin_keys(
+                raw_queue, active_bin_ids
+            )
             phantom = _normalise_phantom(
                 raw_risk, raw_queue, active_bin_ids=active_bin_ids
             ).reset_index(drop=True)
@@ -1598,6 +1675,14 @@ def load_module_data(
                     missing.append(name)
 
     if module1_loaded and module2_loaded:
+        if phantom is not None:
+            phantom = _align_slotting_sku(
+                phantom, slotting, phantom_numeric_keys
+            )
+        if queue is not None:
+            queue = _align_slotting_sku(
+                queue, slotting, queue_numeric_keys
+            )
         detail = f"Loaded live Module 1/2 contracts from {outputs_dir}."
         metadata = {
             "files": list(MODULE_FILES),
@@ -1686,6 +1771,15 @@ def load_module_data(
 
     slotting_out = slotting if module1_loaded else preview.slotting_plan
     putaway_out = putaway if module1_loaded else preview.putaway_instructions
+    if module2_loaded:
+        if phantom is not None:
+            phantom = _align_slotting_sku(
+                phantom, slotting_out, phantom_numeric_keys
+            )
+        if queue is not None:
+            queue = _align_slotting_sku(
+                queue, slotting_out, queue_numeric_keys
+            )
     phantom_out = phantom if module2_loaded else preview.phantom_risk
     queue_out = queue if module2_loaded else preview.cycle_count_queue
 
